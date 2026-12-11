@@ -118,6 +118,7 @@ struct Fighter {
     bool animal = false;
     bool alive = true;
     bool configured = false;
+    int accuracy = -1;
     int blip = 0;
     float hp = 0.f;
     KeroVec3 pos{};
@@ -285,6 +286,9 @@ bool hasWorld(const KeroseneApiV1* api) {
 bool hasBlips(const KeroseneApiV1* api) {
     return api && KEROSENE_API_HAS(api, blip_attach) && KEROSENE_API_HAS(api, blip_remove);
 }
+bool hasPlayerRelation() { return g_api && KEROSENE_API_HAS(g_api, player_side_relation); }
+bool hasPedAccuracy() { return g_api && KEROSENE_API_HAS(g_api, ped_accuracy); }
+bool hasBlipColour() { return g_api && KEROSENE_API_HAS(g_api, blip_colour); }
 void saveItem(KeroItem item) {
     if (item && g_api && KEROSENE_API_HAS(g_api, item_set_saved))
         g_api->item_set_saved(g_api->context, item, 1);
@@ -371,6 +375,12 @@ int32_t combatPreset() {
     return KEROSENE_COMBAT_CHASE;  // assault: WillAdvance, keeps the target, no flee
 }
 
+// Per-ped accuracy: Assault and Cover fire 60-75, Stand holds at 45-55.
+int randomAccuracy() {
+    if (g_combatStyle == 1) return 45 + int(rnd() % 11u);
+    return 60 + int(rnd() % 16u);
+}
+
 // ---- sides --------------------------------------------------------------------------------------
 void makeSides() {
     if (g_sidesMade || !g_world) return;
@@ -403,6 +413,30 @@ void applyRelations() {
     }
 }
 
+// Role -> relation between each faction side and the player's own group. Only available when the World API has
+// player_side_relation; otherwise the target-selection logic is the substitute.
+void applyPlayerRelations() {
+    if (!hasPlayerRelation()) return;
+    for (int i = 0; i < kSideCount; ++i) {
+        if (!g_sides[i]) continue;
+        int level = KEROSENE_REL_NEUTRAL;
+        if (g_role == 0) {
+            level = KEROSENE_REL_RESPECT;  // Watching: the whole war leaves the player alone
+        } else if (g_role == 2) {
+            level = KEROSENE_REL_HATE;     // Target: everyone hunts the player
+        } else {
+            level = (i == 0) ? KEROSENE_REL_RESPECT : KEROSENE_REL_HATE;  // Join faction A
+        }
+        g_api->player_side_relation(g_api->context, g_sides[i], level);
+    }
+}
+
+void resetPlayerRelations() {
+    if (!hasPlayerRelation()) return;
+    for (int i = 0; i < kSideCount; ++i)
+        if (g_sides[i]) g_api->player_side_relation(g_api->context, g_sides[i], KEROSENE_REL_NEUTRAL);
+}
+
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
 bool spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& centre, float minRadius,
               float maxRadius, std::vector<Fighter>& out) {
@@ -426,6 +460,7 @@ bool spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVe
     f.animal = plan.type == FT_ANIMAL;
     f.alive = true;
     f.configured = false;
+    f.accuracy = randomAccuracy();
     f.hp = 100.f;
     f.pos = q.centre;
     out.push_back(f);
@@ -539,10 +574,18 @@ uint32_t blipColour(int faction) {
                                            "blip_colour_yellow", "blip_colour_pink"};
     return joaat(kColours[faction % 5]);
 }
+// Common game blip colour ids: red, green, blue, yellow, purple. Used by blip_colour when available.
+uint32_t blipColourId(int faction) {
+    static const uint32_t kIds[] = {1u, 2u, 3u, 5u, 4u};
+    return kIds[faction % 5];
+}
 void attachBlip(Fighter& f) {
     if (!g_blips || !hasBlips(g_api) || f.blip > 0 || !handleValid(f.h)) return;
     const int32_t b = g_api->blip_attach(g_api->context, f.h, blipSprite(f.faction), blipColour(f.faction));
-    if (b > 0) f.blip = b;
+    if (b > 0) {
+        f.blip = b;
+        if (hasBlipColour()) g_api->blip_colour(g_api->context, b, blipColourId(f.faction));
+    }
 }
 void removeBlip(Fighter& f) {
     if (f.blip > 0 && g_api && hasBlips(g_api)) g_api->blip_remove(g_api->context, f.blip);
@@ -554,6 +597,8 @@ void configureFighter(Fighter& f) {
     if (f.configured || !g_api) return;
     if (g_sides[f.faction]) g_api->ped_set_side(g_api->context, f.h, g_sides[f.faction]);
     if (!f.animal) g_api->ped_combat_style(g_api->context, f.h, combatPreset());
+    if (!f.animal && hasPedAccuracy() && f.accuracy >= 0)
+        g_api->ped_accuracy(g_api->context, f.h, clampInt(f.accuracy, 0, 100));
     f.configured = true;
     if (f.alive) attachBlip(f);
 }
@@ -611,8 +656,8 @@ void startWar() {
 
     g_zoneCentre = player;
     g_spawnCentre = player;
-    // The World API placement helper caps its radius at 80 m; keep min < max inside that limit.
-    g_spawnMax = std::min(80.f, std::max(2.f, float(g_radius) * 0.8f));
+    // Ring stays 0.4-0.8 x zone radius; the placement helper now accepts up to 300 m.
+    g_spawnMax = std::max(2.f, float(g_radius) * 0.8f);
     g_spawnMin = std::max(1.f, std::min(float(g_radius) * 0.4f, g_spawnMax - 2.f));
     g_styleDirty = false;
     g_fighters.clear();
@@ -645,6 +690,7 @@ void startWar() {
     }
 
     applyRelations();
+    applyPlayerRelations();
 
     // Recorded every war: the toggle may be switched on later, and the rule is "it was 0 when the war began".
     g_wantedWasZero = g_api->wanted_get(g_api->context) == 0;
@@ -682,6 +728,7 @@ void stopWar(const char* reason) {
     g_warActive = false;
     g_cancelSpawn = true;
     ++g_warEpoch;
+    resetPlayerRelations();
     refreshStartLabel();
 
     for (Fighter& f : g_fighters) removeBlip(f);
@@ -1022,6 +1069,7 @@ void KEROSENE_CALL onMaxAliveWave(void*, int32_t value) { g_maxAliveWave = clamp
 void KEROSENE_CALL onMaxTotal(void*, int32_t value) { g_maxTotal = clampInt(value, 8, 48); }
 void KEROSENE_CALL onRole(void*, int32_t value) {
     g_role = clampInt(value, 0, 2);
+    if (g_warActive) applyPlayerRelations();
     g_retargetTimer = 3.0;  // apply the new role on the next tick
 }
 void KEROSENE_CALL onKeepWanted(void*, int32_t value) { g_keepWanted = value ? 1 : 0; }
@@ -1190,6 +1238,7 @@ void addonShutdown() {
     g_live = false;
     g_cancelSpawn = true;
     if (g_api) {
+        resetPlayerRelations();
         for (Fighter& f : g_fighters) removeBlip(f);
         despawnBatch(g_fighters);
         {
@@ -1219,7 +1268,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.1.0");
+    std::snprintf(out->version, sizeof out->version, "0.1.1");
     return KEROSENE_OK;
 }
 

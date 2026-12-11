@@ -71,35 +71,34 @@ Addons > Ped War
 
 - All spawning happens on Kerosene's worker fiber through `post_job`; the tick never waits.
 - Spawns use `spawn_ped_placed` with `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT` in a 0.4-0.8 x zone radius
-  ring around the player, clamped to the helper's 80 m placement limit. Faction anchors are spread around the
-  same ring (used to rally when no enemy is left).
+  ring around the player (zone up to 300 m). Faction anchors are spread around the same ring (used to rally
+  when no enemy is left).
 - Factions are addon-owned relationship sides, created once per session and reused. Own sides get
   `HATE`; in Gangs vs Police same-camp sides are `NEUTRAL`. Game-owned groups are never touched.
+- When available, `player_side_relation` sets each faction's relation to the player both ways: Watching =
+  `RESPECT`, Target = `HATE`, Join faction A = A `RESPECT`, the rest `HATE`. It is reset to `NEUTRAL` on
+  Stop War, cleanup and addon shutdown. Without that call the target-selection fallback below applies.
 - Humans get the Heavy weapon loadout and Assault (chase) combat by default: advance, chase on foot, never
   flee. The nearest enemy is refreshed every 3 s. Stand and Cover map to `KEROSENE_COMBAT_STAND` and
-  `KEROSENE_COMBAT_COVER_HOLD`.
+  `KEROSENE_COMBAT_COVER_HOLD`. Per-ped accuracy is randomised: 60-75 for Assault and Cover, 45-55 for Stand.
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
 - Stalemate push: if 10 s pass without a death and total HP barely moves, every other fighter of each side
   is sent toward the enemy centroid.
 - End conditions stop the war and despawn every owned ped; so do Stop War, Clean up now, Effects Off and
   addon shutdown. `Keep wanted down` calls `wanted_clear` at most once a second, only when the player had a
   zero wanted level when the war began.
-- Player role is driven by target selection because the World API does not expose the player's relationship
-  group: Watching excludes the player, Join faction A keeps faction A off the player, Target makes everyone
-  hunt the player.
+- Faction blips use distinct game colours through `blip_colour` (red, green, blue, yellow, purple) when the
+  call is present; otherwise they fall back to distinct blip sprites.
+- Without `player_side_relation`, player role is driven by target selection as a fallback: Watching excludes
+  the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player.
 
 ## Known limits / World API gaps
 
-- **Reinforcements by car are not implemented**; the submenu has only foot waves and an info row saying so.
-- `blip_attach` in this World API build ignores the colour argument (no colour native), so faction blips use
-  different blip styles instead of true per-faction colours.
-- The placement helper caps `max_radius` at 80 m, so zones much larger than ~100 m spawn closer to the player
-  than 0.8 x radius.
-- The World API cannot set the player's relationship group, so a "respect toward the player" relation is not
-  possible; the role logic above is the substitute.
-- The World API has no wanted-level setter, so the wanted level cannot be restored on stop; Ped War simply
-  stops clearing it.
-- There is no ped-catalogue API, so faction model names are embedded and hashed in the addon with the game's
-  64-bit MurmurHash3 model-key algorithm.
+- **Vehicles:** reinforcements by car are not implemented; the submenu has only foot waves and an info row
+  saying so. There is no vehicle reinforcement path yet.
+- **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on
+  stop; Ped War simply stops clearing it.
+- **Catalogue API:** there is no ped-catalogue API, so faction model names are embedded and hashed in the
+  addon with the game's 64-bit MurmurHash3 model-key algorithm.
 - Safety cap is enforced at spawn time; lowering it during a running war does not despawn existing fighters.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
