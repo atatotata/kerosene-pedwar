@@ -66,6 +66,14 @@ int g_escAircraft = 0;     // send aircraft on every other car wave
 int g_escMaxAir = 1;       // 1..2 aircraft at once
 int g_escAirMode = 0;      // 0 Circle & shoot, 1 Land & rappel
 
+// Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
+// occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
+int g_trBoatWaves = 0;
+int g_trDropWaves = 0;
+int g_trPlaneWaves = 0;
+int g_trTrainWaves = 0;
+int g_trMode = 0;
+
 // ---- model sets ---------------------------------------------------------------------------------
 // Model keys are the low 64 bits of MurmurHash3_x64_128 of the lower-case model name, the same key the
 // game uses. Kerosene's own ped catalogue is not exposed to addons, so the names are picked from it.
@@ -144,6 +152,7 @@ std::atomic<unsigned> g_warEpoch{0};
 KeroMenu g_root = 0, g_zoneMenu = 0, g_factionsMenu = 0, g_reinfMenu = 0, g_youMenu = 0, g_safetyMenu = 0;
 KeroMenu g_combatMenu = 0;
 KeroMenu g_escMenu = 0;
+KeroMenu g_trMenu = 0;
 KeroItem g_startItem = 0;
 
 uint32_t g_sides[kSideCount] = {0, 0, 0, 0, 0};
@@ -2278,8 +2287,665 @@ void updateAircraft(double dt) {
     }
 }
 
+// ---- transport reinforcements (0.4.0) ------------------------------------------------------------
+// Boats, paradrops, plane landings and trains share one wave slot per type. Worker jobs only find places and
+// spawn; the tick drives, unloads and turns the crew into ordinary fighters.
+enum TransportType { TR_CAR = 0, TR_BOAT = 1, TR_DROP = 2, TR_LAND = 3, TR_TRAIN = 4 };
+enum TransportPhase { TP_DRIVE = 0, TP_JUMP, TP_WAIT, TP_UNLOAD, TP_DONE };
+
+constexpr int kTrCrewCap = 4;
+constexpr float kBoatWaterMin = 80.f, kBoatWaterMax = 250.f, kBoatShoreMax = 120.f;
+constexpr float kDropAlt = 120.f;       // parachute run altitude (80-150)
+constexpr float kLandOffset = 700.f;    // plane spawn distance from the runway point
+constexpr float kLandAlt = 150.f;
+constexpr double kBoatGiveUp = 50.0, kLandGiveUp = 60.0, kTrainGiveUp = 45.0;
+constexpr double kTrWatch = 1.0, kTrUnloadSeconds = 2.0, kDropJumpGap = 0.7;
+
+struct TransportRun {
+    int index = 0;
+    int type = TR_CAR;
+    int faction = 0;
+    int theme = FT_GANG;
+    KeroHandle veh{};
+    KeroHandle crew[kTrCrewCap]{};
+    int crewCount = 0;
+    bool crewConverted = false;
+    int phase = TP_DRIVE;
+    double timer = 0.0, watchTimer = 0.0, stallTimer = 0.0, jumpTimer = 0.0, logTimer = 0.0;
+    int jumped = 0;
+    unsigned char crewState[kTrCrewCap] = {};  // 0 in vehicle, 1 jumping, 2 landed, 3 dead
+    KeroVec3 target{};
+    KeroVec3 land{};
+    KeroVec3 goal{};
+    KeroVec3 pos{};
+    float speed = 0.f, height = -1.f;
+    bool exists = true;
+    char model[32] = {};
+};
+
+struct TransportSpawnCtx {
+    unsigned epoch = 0;
+    int type = TR_BOAT;
+    int faction = 0;
+    int theme = FT_GANG;
+    int crew = 2;
+    uint64_t model = 0;
+    char modelName[32] = {};
+    KeroVec3 centre{};
+    KeroVec3 anchor{};
+    KeroVec3 place{};
+    float angle = 0.f;
+    uint32_t seed = 1;
+};
+
+struct TransportSpawnResult {
+    unsigned epoch = 0;
+    int type = TR_BOAT;
+    int faction = 0;
+    int theme = FT_GANG;
+    int crew = 0;
+    int crewCount = 0;
+    bool ok = false;
+    KeroHandle veh{};
+    KeroHandle peds[kTrCrewCap]{};
+    KeroVec3 pos{};
+    KeroVec3 target{};
+    KeroVec3 land{};
+    KeroVec3 goal{};
+    char model[32] = {};
+};
+
+std::vector<TransportRun> g_transports;
+std::vector<TransportSpawnResult> g_trQueue;
+std::mutex g_trMutex;
+std::atomic<int> g_trJobs{0};
+std::atomic<int> g_trTypeJobs[5] = {};
+std::atomic<int> g_trReserve{0};
+int g_trSerial = 0;
+int g_trRotate = 0;
+int g_trSent[5] = {}, g_trArrived[5] = {}, g_trUnloaded[5] = {}, g_trGaveUp[5] = {}, g_trFall[5] = {};
+
+// Places are re-read at most once per zone (or every 100 m the zone moves), never per transport.
+struct TransportPlaces {
+    KeroVec3 centre{};
+    bool valid = false;
+    KeroPlace airports[8]{};
+    int airportCount = 0;
+    KeroPlace stations[8]{};
+    int stationCount = 0;
+    KeroPlace marinas[4]{};
+    int marinaCount = 0;
+};
+TransportPlaces g_trPlaces;
+
+bool hasBoatsApi() {
+    return g_api && KEROSENE_API_HAS(g_api, find_water_spawn) && KEROSENE_API_HAS(g_api, find_shore) &&
+           KEROSENE_API_HAS(g_api, spawn_boat_crew) && KEROSENE_API_HAS(g_api, boat_drive_to) &&
+           KEROSENE_API_HAS(g_api, boat_anchor) && KEROSENE_API_HAS(g_api, vehicle_info) &&
+           KEROSENE_API_HAS(g_api, vehicle_unload) && KEROSENE_API_HAS(g_api, despawn);
+}
+bool hasDropApi() {
+    return g_api && hasAircraft() && KEROSENE_API_HAS(g_api, ped_parachute) &&
+           KEROSENE_API_HAS(g_api, ped_parachute_state);
+}
+bool hasPlaneApi() { return hasAircraft() && hasDropApi(); }
+bool hasTrainApi() {
+    return g_api && KEROSENE_API_HAS(g_api, spawn_train_crew) && KEROSENE_API_HAS(g_api, train_speed) &&
+           KEROSENE_API_HAS(g_api, places_near);
+}
+bool hasPlacesApi() { return g_api && KEROSENE_API_HAS(g_api, places_near); }
+
+const char* transportName(int type) {
+    switch (type) {
+        case TR_BOAT: return "boat";
+        case TR_DROP: return "paradrop";
+        case TR_LAND: return "plane landing";
+        case TR_TRAIN: return "train";
+        default: return "car";
+    }
+}
+
+int transportTypeActive(int type) {
+    int n = 0;
+    for (const TransportRun& r : g_transports)
+        if (r.type == type && r.phase != TP_DONE) ++n;
+    n += g_trTypeJobs[type].load();
+    return n;
+}
+
+int transportCrewPending() {
+    int n = 0;
+    for (const TransportRun& r : g_transports)
+        if (!r.crewConverted) n += r.crewCount;
+    return n + std::max(0, g_trReserve.load());
+}
+
+void refreshTransportPlaces() {
+    if (!hasPlacesApi()) {
+        g_trPlaces.valid = false;
+        return;
+    }
+    if (g_trPlaces.valid && dist3(g_trPlaces.centre, g_zoneCentre) <= 100.f) return;
+    g_trPlaces.centre = g_zoneCentre;
+    g_trPlaces.valid = true;
+    g_trPlaces.airportCount = 0;
+    g_trPlaces.stationCount = 0;
+    g_trPlaces.marinaCount = 0;
+    if (!g_trDropWaves && !g_trPlaneWaves && !g_trTrainWaves && !g_trBoatWaves) return;
+    if (g_trPlaneWaves || g_trDropWaves) {
+        for (KeroPlace& p : g_trPlaces.airports) p = KeroPlace{};
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_AIRPORT, g_zoneCentre, 600.f,
+                                        g_trPlaces.airports, 8);
+        g_trPlaces.airportCount = clampInt(n, 0, 8);
+    }
+    if (g_trTrainWaves) {
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_STATION, g_zoneCentre, 300.f,
+                                        g_trPlaces.stations, 8);
+        g_trPlaces.stationCount = clampInt(n, 0, 8);
+    }
+    if (g_trBoatWaves) {
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_MARINA, g_zoneCentre, 400.f,
+                                        g_trPlaces.marinas, 4);
+        g_trPlaces.marinaCount = clampInt(n, 0, 4);
+    }
+}
+
+// Most terrain-appropriate first. Auto takes it half the time, otherwise a car; Mixed rotates through all
+// available options including the car.
+int pickTransport(int faction, int tier, char* why, size_t whySize) {
+    (void)faction;
+    std::snprintf(why, whySize, "car");
+    if (g_trMode == 1) return TR_CAR;
+    int options[5];
+    int count = 0;
+    int best = TR_CAR;
+    int bestScore = -1;
+    auto consider = [&](int type, int score) {
+        options[count++] = type;
+        if (score > bestScore) {
+            bestScore = score;
+            best = type;
+        }
+    };
+    const bool dropOk = g_trDropWaves && hasDropApi() && (tier >= 3 || !g_escalation);
+    const bool landOk = g_trPlaneWaves && hasPlaneApi() && g_trPlaces.airportCount > 0 &&
+                        (tier >= 4 || !g_escalation);
+    const bool trainOk = g_trTrainWaves && hasTrainApi() && g_trPlaces.stationCount > 0;
+    const bool boatOk = g_trBoatWaves && hasBoatsApi();
+    if (boatOk) consider(TR_BOAT, g_trPlaces.marinaCount > 0 ? 2 : 0);
+    if (dropOk) consider(TR_DROP, 1);
+    if (landOk) consider(TR_LAND, 3);
+    if (trainOk) consider(TR_TRAIN, 1);
+    if (count == 0) return TR_CAR;
+    if (g_trMode == 2) {
+        const int type = options[g_trRotate++ % count];
+        std::snprintf(why, whySize, "mixed rotation");
+        return type;
+    }
+    if ((rnd() % 100u) >= 50u) return TR_CAR;
+    switch (best) {
+        case TR_BOAT: std::snprintf(why, whySize, "marina within 400 m"); break;
+        case TR_DROP: std::snprintf(why, whySize, g_escalation ? "tier %d paradrop" : "escalation off", tier); break;
+        case TR_LAND: std::snprintf(why, whySize, "airport within 600 m, tier %d", tier); break;
+        case TR_TRAIN: std::snprintf(why, whySize, "station within 300 m"); break;
+        default: break;
+    }
+    return best;
+}
+
+const char* boatModelName(int theme, int seq) {
+    static const char* const kLawBoat = "lurepredator";
+    static const char* const kGangBoats[] = {"squalo", "speeder700gt", "dinghy"};
+    static const char* const kLocalBoats[] = {"dinghy", "seashark"};
+    if (theme == FT_LAW) return kLawBoat;
+    if (theme == FT_LOCAL) return kLocalBoats[seq % 2];
+    return kGangBoats[seq % 3];
+}
+
+uint64_t boatModelKey(const char* name) {
+    // Police Lurepredator is catalogued separately in models_default.inc; the plain key is not the police boat.
+    if (std::strcmp(name, "lurepredator") == 0) return 0x4788466D317AC90CULL;
+    return modelKey(name);
+}
+
+// vehicles.txt Planes that seat four or more; dodo stays for parity with the old air path.
+const char* const kPlaneModels[] = {"dodo", "shamal", "nimbus"};
+
+// Queue a failed spawn so drainTransports still releases the job, type and crew reservations.
+void pushTransportResult(const TransportSpawnResult& r) {
+    std::lock_guard<std::mutex> lock(g_trMutex);
+    g_trQueue.push_back(r);
+}
+
+void transportSpawnJob(void* user) {
+    TransportSpawnCtx* ctx = static_cast<TransportSpawnCtx*>(user);
+    if (!ctx) return;
+    if (g_cancelSpawn || ctx->epoch != g_warEpoch.load()) {
+        delete ctx;
+        return;
+    }
+    TransportSpawnResult r;
+    r.epoch = ctx->epoch;
+    r.type = ctx->type;
+    r.faction = ctx->faction;
+    r.theme = ctx->theme;
+    r.crew = ctx->crew;
+    std::snprintf(r.model, sizeof r.model, "%s", ctx->modelName);
+    r.goal = ctx->anchor;
+    const uint64_t model = ctx->model;
+    if (ctx->type == TR_BOAT) {
+        KeroSpawnQuery q{};
+        q.size = sizeof q;
+        q.mode = KEROSENE_SPAWN_WATER;
+        q.flags = KEROSENE_SPAWN_OUT_OF_SIGHT;
+        q.centre = g_zoneCentre;
+        q.min_radius = kBoatWaterMin;
+        q.max_radius = kBoatWaterMax;
+        q.seed = ctx->seed;
+        KeroVec3 water{};
+        float heading = 0.f;
+        if (g_api->find_water_spawn(g_api->context, &q, &water, &heading) != KEROSENE_OK) {
+            logf(KEROSENE_LOG_INFO, "transport boat: no water %.0f-%.0f m from the zone", kBoatWaterMin,
+                 kBoatWaterMax);
+            pushTransportResult(r);
+            delete ctx;
+            return;
+        }
+        KeroVec3 land{}, approach{};
+        if (g_api->find_shore(g_api->context, g_zoneCentre, water, kBoatShoreMax, &land, &approach) != KEROSENE_OK) {
+            logf(KEROSENE_LOG_INFO, "transport boat: no shore within %.0f m of the zone", kBoatShoreMax);
+            pushTransportResult(r);
+            delete ctx;
+            return;
+        }
+        r.pos = water;
+        r.target = approach;
+        r.land = land;
+        int32_t n = g_api->spawn_boat_crew(g_api->context, model, water, heading, uint32_t(ctx->crew),
+                                           uint32_t(crewCategory(ctx->theme)), &r.veh, r.peds, kTrCrewCap);
+        if (n < 0 || !handleValid(r.veh)) {
+            r.veh = KeroHandle{};
+            logLine(KEROSENE_LOG_WARNING, "transport boat: spawn failed.");
+        } else {
+            r.crewCount = clampInt(n, 0, kTrCrewCap);
+            r.ok = true;
+        }
+    } else if (ctx->type == TR_DROP) {
+        KeroVec3 at = ctx->anchor;
+        at.x += std::cos(ctx->angle) * 220.f;
+        at.y += std::sin(ctx->angle) * 220.f;
+        at.z = kDropAlt;
+        const float heading = ctx->angle + kPi;
+        int32_t n = g_api->spawn_air_crew(g_api->context, model, at, heading, ctx->crew, int32_t(crewCategory(ctx->theme)),
+                                          &r.veh, r.peds, kTrCrewCap);
+        if (n < 0 || !handleValid(r.veh)) {
+            r.veh = KeroHandle{};
+            logLine(KEROSENE_LOG_WARNING, "transport paradrop: plane spawn failed.");
+        } else {
+            r.crewCount = clampInt(n, 0, kTrCrewCap);
+            r.pos = at;
+            r.target = ctx->anchor;
+            r.land = ctx->anchor;
+            r.ok = true;
+        }
+    } else if (ctx->type == TR_LAND) {
+        KeroVec3 dir{ctx->place.x - g_zoneCentre.x, ctx->place.y - g_zoneCentre.y, 0.f};
+        const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+        if (len > 1.f) {
+            dir.x /= len;
+            dir.y /= len;
+        } else {
+            dir.x = 1.f;
+            dir.y = 0.f;
+        }
+        KeroVec3 at = ctx->place;
+        at.x -= dir.x * kLandOffset;
+        at.y -= dir.y * kLandOffset;
+        at.z = kLandAlt;
+        const float heading = std::atan2(dir.y, dir.x);
+        int32_t n = g_api->spawn_air_crew(g_api->context, model, at, heading, ctx->crew, int32_t(crewCategory(ctx->theme)),
+                                          &r.veh, r.peds, kTrCrewCap);
+        if (n < 0 || !handleValid(r.veh)) {
+            r.veh = KeroHandle{};
+            logLine(KEROSENE_LOG_WARNING, "transport plane: spawn failed.");
+        } else {
+            r.crewCount = clampInt(n, 0, kTrCrewCap);
+            r.pos = at;
+            r.target = ctx->place;
+            r.land = ctx->place;
+            r.ok = true;
+        }
+    } else if (ctx->type == TR_TRAIN) {
+        int32_t n = g_api->spawn_train_crew(g_api->context, model, ctx->place, uint32_t(ctx->crew),
+                                            uint32_t(crewCategory(ctx->theme)), 1u, &r.veh, r.peds, kTrCrewCap);
+        if (n < 0 || !handleValid(r.veh)) {
+            r.veh = KeroHandle{};
+            logLine(KEROSENE_LOG_WARNING, "transport train: spawn failed (experimental).");
+        } else {
+            r.crewCount = clampInt(n, 0, kTrCrewCap);
+            r.pos = ctx->place;
+            r.target = ctx->place;
+            r.land = ctx->place;
+            r.ok = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_trMutex);
+        g_trQueue.push_back(r);
+    }
+    delete ctx;
+}
+
+void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
+    if (t.crewConverted) return;
+    int added = 0;
+    for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i) {
+        if (!handleValid(t.crew[i]) || t.crewState[i] >= 2) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, t.crew[i], &info) != KEROSENE_OK || !info.alive) continue;
+        Fighter f{};
+        f.h = t.crew[i];
+        f.faction = t.faction;
+        f.type = t.theme;
+        f.alive = true;
+        f.configured = false;
+        f.accuracy = randomAccuracy();
+        f.hp = float(info.health);
+        f.pos = info.pos;
+        configureFighter(f);
+        armOrQueue(f.h, f.type);
+        g_fighters.push_back(f);
+        ++added;
+        ++g_spawnedTotal;
+        g_api->ped_go_to(g_api->context, f.h, where, 1.5f);
+        const KeroHandle enemy = nearestEnemyPed(t.faction, info.pos);
+        if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+    }
+    t.crewConverted = true;
+    if (added > 0) ++g_trUnloaded[t.type];
+    logf(KEROSENE_LOG_INFO, "transport %d (%s): unloaded %d/%d at the fight", t.index, transportName(t.type), added,
+         t.crewCount);
+}
+
+void despawnTransport(TransportRun& t) {
+    if (!g_api) return;
+    if (!t.crewConverted)
+        for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i)
+            if (handleValid(t.crew[i])) g_api->despawn(g_api->context, t.crew[i]);
+    if (handleValid(t.veh)) g_api->despawn(g_api->context, t.veh);
+    t.veh = KeroHandle{};
+}
+
+int cleanupTransports() {
+    int vehicles = 0;
+    if (!g_api) {
+        g_transports.clear();
+        return 0;
+    }
+    for (TransportRun& t : g_transports) {
+        if (handleValid(t.veh)) ++vehicles;
+        despawnTransport(t);
+    }
+    g_transports.clear();
+    std::vector<TransportSpawnResult> queued;
+    {
+        std::lock_guard<std::mutex> lock(g_trMutex);
+        queued.swap(g_trQueue);
+    }
+    for (TransportSpawnResult& r : queued) {
+        std::lock_guard<std::mutex> lock(g_trMutex);
+        g_trJobs.fetch_sub(1);
+        g_trTypeJobs[r.type].fetch_sub(1);
+        g_trReserve.fetch_sub(r.crew);
+        if (handleValid(r.veh)) {
+            g_api->despawn(g_api->context, r.veh);
+            ++vehicles;
+        }
+        for (int i = 0; i < kTrCrewCap; ++i)
+            if (handleValid(r.peds[i])) g_api->despawn(g_api->context, r.peds[i]);
+    }
+    return vehicles;
+}
+
+void drainTransports() {
+    std::vector<TransportSpawnResult> spawned;
+    {
+        std::lock_guard<std::mutex> lock(g_trMutex);
+        if (!g_trQueue.empty()) spawned.swap(g_trQueue);
+    }
+    const unsigned epoch = g_warEpoch.load();
+    for (TransportSpawnResult& r : spawned) {
+        g_trJobs.fetch_sub(1);
+        g_trTypeJobs[r.type].fetch_sub(1);
+        g_trReserve.fetch_sub(r.crew);
+        if (!g_warActive || g_cancelSpawn || r.epoch != epoch || !r.ok) {
+            if (handleValid(r.veh)) g_api->despawn(g_api->context, r.veh);
+            for (int i = 0; i < kTrCrewCap; ++i)
+                if (handleValid(r.peds[i])) g_api->despawn(g_api->context, r.peds[i]);
+            continue;
+        }
+        TransportRun t;
+        t.index = ++g_trSerial;
+        t.type = r.type;
+        t.faction = r.faction;
+        t.theme = r.theme;
+        t.veh = r.veh;
+        for (int i = 0; i < kTrCrewCap; ++i) t.crew[i] = r.peds[i];
+        t.crewCount = r.crewCount;
+        t.phase = TP_DRIVE;
+        t.pos = r.pos;
+        t.target = r.target;
+        t.land = r.land;
+        t.goal = r.goal;
+        std::snprintf(t.model, sizeof t.model, "%s", r.model);
+        for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i) {
+            if (!handleValid(t.crew[i])) continue;
+            if (g_sides[t.faction]) g_api->ped_set_side(g_api->context, t.crew[i], g_sides[t.faction]);
+            g_api->ped_combat_style(g_api->context, t.crew[i], combatPreset());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, t.crew[i], randomAccuracy());
+            armOrQueue(t.crew[i], r.theme);
+        }
+        if (r.type == TR_BOAT) {
+            g_api->boat_drive_to(g_api->context, t.veh, t.target, 15.f, 1);
+        } else if (r.type == TR_TRAIN) {
+            g_api->train_speed(g_api->context, t.veh, 6.f);
+        } else if (r.type == TR_LAND) {
+            KeroVec3 runway = r.target;
+            g_api->air_task(g_api->context, t.veh, KEROSENE_AIR_LAND_RUNWAY, runway, KEROSENE_HANDLE_NONE, 30.f, 0.f,
+                            0.f);
+        } else {
+            KeroVec3 above = r.goal;
+            above.z += 100.f;
+            g_api->air_task(g_api->context, t.veh, KEROSENE_AIR_GOTO, above, KEROSENE_HANDLE_NONE, 40.f, 0.f,
+                            0.f);
+        }
+        ++g_trSent[r.type];
+        logf(KEROSENE_LOG_INFO, "transport %d (%s, %s, faction %d, crew %d) spawned %.0f m from the zone", t.index,
+             transportName(t.type), t.model, t.faction, t.crewCount, double(dist3(t.pos, g_zoneCentre)));
+        g_transports.push_back(t);
+    }
+}
+
+void updateTransports(double dt) {
+    if (!g_api) return;
+    for (size_t i = 0; i < g_transports.size();) {
+        TransportRun& t = g_transports[i];
+        t.timer += dt;
+        t.watchTimer += dt;
+        t.logTimer += dt;
+        if (t.phase != TP_DONE && t.watchTimer >= kTrWatch && handleValid(t.veh)) {
+            t.watchTimer = 0.0;
+            KeroVehicleInfoV1 info{};
+            info.size = sizeof info;
+            if (g_api->vehicle_info(g_api->context, t.veh, &info) == KEROSENE_OK) {
+                t.exists = info.exists != 0;
+                t.pos = info.pos;
+                t.speed = info.speed;
+            }
+            t.height = KEROSENE_API_HAS(g_api, entity_height_above_ground)
+                           ? g_api->entity_height_above_ground(g_api->context, t.veh)
+                           : -1.f;
+        }
+        if (t.logTimer >= 5.0 && t.phase == TP_DRIVE) {
+            t.logTimer = 0.0;
+            logf(KEROSENE_LOG_INFO, "transport %d (%s): %.0f m to target, speed %.1f m/s", t.index,
+                 transportName(t.type), double(dist3(t.pos, t.target)), double(t.speed));
+        }
+
+        if (t.phase == TP_DRIVE) {
+            bool arrived = false, giveUp = false;
+            if (t.type == TR_BOAT) {
+                if (t.speed < 1.f) t.stallTimer += kTrWatch; else t.stallTimer = 0.0;
+                arrived = dist3(t.pos, t.target) <= 10.f || t.stallTimer >= 4.0;
+                giveUp = t.timer >= kBoatGiveUp;
+                if (arrived) {
+                    g_api->boat_anchor(g_api->context, t.veh, 1);
+                    g_api->vehicle_unload(g_api->context, t.veh, 0);
+                    logf(KEROSENE_LOG_INFO, "transport %d (boat): arrived at shore, unloading", t.index);
+                    ++g_trArrived[t.type];
+                    t.phase = TP_UNLOAD;
+                    t.timer = 0.0;
+                } else if (giveUp) {
+                    // Unload wherever it is, but only if the stop is near land.
+                    if (dist3(t.pos, t.land) <= 60.f) {
+                        g_api->vehicle_unload(g_api->context, t.veh, 0);
+                        logf(KEROSENE_LOG_INFO, "transport %d (boat): gave up after %.0f s, unloading near land",
+                             t.index, t.timer);
+                        t.phase = TP_UNLOAD;
+                    } else {
+                        logf(KEROSENE_LOG_INFO, "transport %d (boat): gave up after %.0f s away from land", t.index,
+                             t.timer);
+                        t.phase = TP_DONE;
+                    }
+                    t.timer = 0.0;
+                    ++g_trGaveUp[t.type];
+                }
+            } else if (t.type == TR_DROP) {
+                const float d = std::sqrt((t.pos.x - t.goal.x) * (t.pos.x - t.goal.x) +
+                                          (t.pos.y - t.goal.y) * (t.pos.y - t.goal.y));
+                if (d <= 45.f || t.timer >= 30.0) {
+                    logf(KEROSENE_LOG_INFO, "transport %d (paradrop): over the drop zone at %.0f m", t.index,
+                         double(t.height));
+                    ++g_trArrived[t.type];
+                    t.phase = TP_JUMP;
+                    t.timer = 0.0;
+                    t.jumpTimer = kDropJumpGap;
+                }
+            } else if (t.type == TR_LAND) {
+                if (t.speed < 2.f && t.height >= 0.f && t.height < 3.f) {
+                    g_api->vehicle_unload(g_api->context, t.veh, 0);
+                    logf(KEROSENE_LOG_INFO, "transport %d (plane): touched down and stopped, unloading", t.index);
+                    ++g_trArrived[t.type];
+                    t.phase = TP_UNLOAD;
+                    t.timer = 0.0;
+                } else if (t.timer >= kLandGiveUp) {
+                    ++g_trGaveUp[t.type];
+                    logf(KEROSENE_LOG_INFO, "transport %d (plane): gave up landing after %.0f s", t.index, t.timer);
+                    if (hasDropApi() && t.height >= 30.f) {
+                        for (int c = 0; c < t.crewCount && c < kTrCrewCap; ++c) {
+                            if (!handleValid(t.crew[c]) || t.crewState[c]) continue;
+                            if (g_api->ped_parachute(g_api->context, t.crew[c]) == KEROSENE_OK) {
+                                t.crewState[c] = 1;
+                                ++t.jumped;
+                            }
+                        }
+                        logLine(KEROSENE_LOG_INFO, "transport plane: switching to a paradrop");
+                        t.phase = TP_WAIT;
+                    } else {
+                        t.phase = TP_DONE;
+                    }
+                    t.timer = 0.0;
+                }
+            } else if (t.type == TR_TRAIN) {
+                if (dist3(t.pos, t.target) <= 150.f || t.timer >= 30.0) {
+                    g_api->train_speed(g_api->context, t.veh, 0.f);
+                    logf(KEROSENE_LOG_INFO, "transport %d (train): stopping at the station", t.index);
+                    ++g_trArrived[t.type];
+                    t.phase = TP_UNLOAD;
+                    t.timer = 0.0;
+                } else if (t.timer >= kTrainGiveUp) {
+                    g_api->train_speed(g_api->context, t.veh, 0.f);
+                    logf(KEROSENE_LOG_INFO, "transport %d (train): gave up after %.0f s", t.index, t.timer);
+                    ++g_trGaveUp[t.type];
+                    t.phase = TP_UNLOAD;
+                    t.timer = 0.0;
+                }
+            }
+        } else if (t.phase == TP_JUMP) {
+            t.jumpTimer += dt;
+            while (t.jumpTimer >= kDropJumpGap && t.jumped < t.crewCount) {
+                t.jumpTimer -= kDropJumpGap;
+                const int c = t.jumped;
+                ++t.jumped;
+                if (!handleValid(t.crew[c])) continue;
+                if (g_api->ped_parachute(g_api->context, t.crew[c]) == KEROSENE_OK)
+                    t.crewState[c] = 1;
+                else
+                    t.crewState[c] = 3;
+            }
+            if (t.jumped >= t.crewCount) {
+                t.phase = TP_WAIT;
+                t.timer = 0.0;
+                t.jumpTimer = 0.0;
+            }
+        } else if (t.phase == TP_WAIT) {
+            int pending = 0;
+            for (int c = 0; c < t.crewCount && c < kTrCrewCap; ++c) {
+                if (t.crewState[c] == 2 || t.crewState[c] == 3) continue;
+                if (!handleValid(t.crew[c])) {
+                    t.crewState[c] = 3;
+                    continue;
+                }
+                KeroPedInfoV1 info{};
+                info.size = sizeof info;
+                if (g_api->ped_info(g_api->context, t.crew[c], &info) != KEROSENE_OK || !info.alive) {
+                    t.crewState[c] = 3;
+                    ++g_trFall[t.type];
+                    logf(KEROSENE_LOG_WARNING, "transport %d (%s): crew %d died in the drop", t.index,
+                         transportName(t.type), c);
+                    continue;
+                }
+                const int32_t state = g_api->ped_parachute_state(g_api->context, t.crew[c]);
+                if (state == 3) {
+                    t.crewState[c] = 2;
+                    transportCrewToFighters(t, t.goal);
+                } else {
+                    ++pending;
+                }
+            }
+            if (pending == 0) {
+                // Anything still airborne after the plane leaves is converted on the next poll.
+                transportCrewToFighters(t, t.goal);
+                t.phase = TP_DONE;
+                t.timer = 0.0;
+            }
+        } else if (t.phase == TP_UNLOAD) {
+            if (t.timer >= kTrUnloadSeconds) {
+                transportCrewToFighters(t, t.land);
+                t.phase = TP_DONE;
+            }
+        }
+
+        if (t.phase == TP_DONE) {
+            if (handleValid(t.veh)) {
+                g_api->despawn(g_api->context, t.veh);
+                t.veh = KeroHandle{};
+            }
+            if (!t.crewConverted)
+                for (int c = 0; c < t.crewCount && c < kTrCrewCap; ++c)
+                    if (handleValid(t.crew[c]) && t.crewState[c] != 2) g_api->despawn(g_api->context, t.crew[c]);
+            g_transports.erase(g_transports.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
+    }
+}
+
 void updateCarWaves(double dt) {
-    if (!g_carWaves || !hasCars()) return;
+    const bool anyTransport =
+        g_trBoatWaves || g_trDropWaves || g_trPlaneWaves || g_trTrainWaves;
+    if ((!g_carWaves && !anyTransport) || !hasCars()) return;
     if (g_carLimitHit.load()) return;
     g_carTimer += dt;
     if (g_carTimer < double(g_carInterval)) return;
@@ -2298,12 +2964,24 @@ void updateCarWaves(double dt) {
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
     const int maxCars = std::min(g_maxCarsAlive, kCarHardLimit);
     const int airAlive = int(g_aircraft.size()) + std::max(0, g_airJobs.load());
-    const int slots = std::max(0, maxCars - int(g_cars.size()) - std::max(0, g_carJobs.load()) - airAlive);
-    const int room = cap - ownedPedCount() - carCrewPending() - airCrewPending();
+    const int trActive = int(g_transports.size()) + std::max(0, g_trJobs.load());
+    const int slots = std::max(0, maxCars - int(g_cars.size()) - std::max(0, g_carJobs.load()) - airAlive - trActive);
+    const int room =
+        cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
     int cars = std::min(g_carsPerWave, slots);
     cars = std::min(cars, room / std::max(1, g_crewPerCar));
+    if (!g_carWaves) cars = 0;  // a transport-only wave brings no cars
 
     const int tier = factionTier();
+    refreshTransportPlaces();
+    char trWhy[64] = "car";
+    int trType = pickTransport(faction, tier, trWhy, sizeof trWhy);
+    if (!g_carWaves && trType == TR_CAR) return;  // transports-only wave: nothing to send this time
+    if (trType != TR_CAR && (transportTypeActive(trType) >= 1 || slots <= 0 || room < 2)) {
+        logf(KEROSENE_LOG_INFO, "transport %s skipped: %s", transportName(trType),
+             transportTypeActive(trType) >= 1 ? "one is already active" : "no slot or room");
+        trType = TR_CAR;
+    }
     const int airType = g_plans[faction].type;
     const bool airTierOk = airType == FT_LAW ? tier >= 3 : tier >= 4;
     const int airSlots = clampInt(g_escMaxAir, 1, 2) - int(g_aircraft.size()) - std::max(0, g_airJobs.load());
@@ -2311,15 +2989,62 @@ void updateCarWaves(double dt) {
     const bool wantAir = g_escAircraft && g_escalation && hasAircraft() && airTierOk && airSlots > 0 &&
                          room >= kAirCrewWanted && slots > 0 && g_airWaveToggle;
     if (wantAir && cars > 0) --cars;  // the aircraft takes one car's place
-    if (cars <= 0 && !wantAir) {
+    if (trType != TR_CAR && cars > 0) --cars;  // a transport takes one car's place too
+    if (cars <= 0 && !wantAir && trType == TR_CAR) {
         if (slots <= 0) logLine(KEROSENE_LOG_INFO, "car wave skipped: the vehicle limit is reached");
         else logLine(KEROSENE_LOG_INFO, "car wave skipped: the ped cap leaves no room");
         return;
     }
 
     ++g_carWavesSent;
-    logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s)%s for faction %d, tier %d", g_carWavesSent, cars,
-         wantAir ? " + 1 aircraft" : "", faction, tier);
+    char trText[48] = {};
+    if (trType != TR_CAR) std::snprintf(trText, sizeof trText, " + 1 %s", transportName(trType));
+    logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s)%s%s for faction %d, tier %d", g_carWavesSent, cars,
+         wantAir ? " + 1 aircraft" : "", trText, faction, tier);
+
+    if (trType != TR_CAR) {
+        const bool airTransport = trType == TR_DROP || trType == TR_LAND;
+        const int crew = airTransport ? 2 : clampInt(g_crewPerCar, 2, kTrCrewCap);
+        TransportSpawnCtx* ctx = new TransportSpawnCtx;
+        ctx->epoch = g_warEpoch.load();
+        ctx->type = trType;
+        ctx->faction = faction;
+        ctx->theme = g_plans[faction].type;
+        ctx->crew = crew;
+        ctx->centre = g_zoneCentre;
+        ctx->anchor = g_anchor[faction];
+        ctx->angle = g_sectorAngle[faction];
+        ctx->seed = g_warEpoch.load() * 977u + unsigned(g_trSerial + 1);
+        const char* modelName = "dinghy";
+        if (trType == TR_BOAT) {
+            modelName = boatModelName(ctx->theme, g_trSent[TR_BOAT] + g_trTypeJobs[TR_BOAT].load());
+            ctx->model = boatModelKey(modelName);
+        } else if (trType == TR_DROP || trType == TR_LAND) {
+            modelName = kPlaneModels[(g_trSent[TR_DROP] + g_trSent[TR_LAND]) % 3];
+            ctx->model = modelKey(modelName);
+        } else {
+            modelName = (g_trSent[TR_TRAIN] % 2) ? "freight" : "metrotrain2";
+            ctx->model = modelKey(modelName);
+        }
+        std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", modelName);
+        if (trType == TR_LAND) {
+            if (g_trPlaces.airportCount > 0) ctx->place = g_trPlaces.airports[0].pos;
+        } else if (trType == TR_TRAIN) {
+            if (g_trPlaces.stationCount > 0) ctx->place = g_trPlaces.stations[0].pos;
+        }
+        g_trJobs.fetch_add(1);
+        g_trTypeJobs[trType].fetch_add(1);
+        g_trReserve.fetch_add(crew);
+        logf(KEROSENE_LOG_INFO, "transport pick %s for faction %d (reason %s)", transportName(trType), faction,
+             trWhy);
+        if (g_api->post_job(g_api->context, "Ped War: transport", transportSpawnJob, ctx) != KEROSENE_OK) {
+            g_trJobs.fetch_sub(1);
+            g_trTypeJobs[trType].fetch_sub(1);
+            g_trReserve.fetch_sub(crew);
+            delete ctx;
+            logLine(KEROSENE_LOG_WARNING, "transport job not queued.");
+        }
+    }
 
     if (wantAir) {
         AirSpawnCtx* ctx = new AirSpawnCtx;
@@ -2395,7 +3120,8 @@ void updateCarWaves(double dt) {
 void startWar() {
     if (!g_world) return;
     // A start while one runs is a restart: tear the old war (and its in-flight spawns and cars) down first.
-    if (g_warActive || ownedPedCount() > 0 || !g_cars.empty() || !g_aircraft.empty()) stopWar("War restarted.");
+    if (g_warActive || ownedPedCount() > 0 || !g_cars.empty() || !g_aircraft.empty() || !g_transports.empty())
+        stopWar("War restarted.");
     if (!g_sidesMade) makeSides();
     bool sidesOk = true;
     for (int i = 0; i < kSideCount; ++i)
@@ -2504,6 +3230,18 @@ void startWar() {
     g_airReserve = 0;
     g_airWaveToggle = false;
     g_rhinoSent = false;
+    // Transport reinforcement bookkeeping per war; the places cache refreshes on the first wave.
+    g_trSent[0] = g_trSent[1] = g_trSent[2] = g_trSent[3] = g_trSent[4] = 0;
+    g_trArrived[0] = g_trArrived[1] = g_trArrived[2] = g_trArrived[3] = g_trArrived[4] = 0;
+    g_trUnloaded[0] = g_trUnloaded[1] = g_trUnloaded[2] = g_trUnloaded[3] = g_trUnloaded[4] = 0;
+    g_trGaveUp[0] = g_trGaveUp[1] = g_trGaveUp[2] = g_trGaveUp[3] = g_trGaveUp[4] = 0;
+    g_trFall[0] = g_trFall[1] = g_trFall[2] = g_trFall[3] = g_trFall[4] = 0;
+    g_trJobs = 0;
+    g_trReserve = 0;
+    g_trSerial = 0;
+    g_trRotate = 0;
+    for (int i = 0; i < 5; ++i) g_trTypeJobs[i] = 0;
+    g_trPlaces = TransportPlaces{};
     g_escTier = g_escalation ? std::min(g_escMaxTier, g_escStartTier) : -1;
     g_escTierLogged = -1;
     {
@@ -2625,7 +3363,7 @@ void startWar() {
 }
 
 void stopWar(const char* reason) {
-    if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty()) {
+    if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty() && g_transports.empty()) {
         // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
         logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 cars, 0 aircraft, 0 blips, 0 sides reset");
         if (reason) note(reason);
@@ -2657,6 +3395,14 @@ void stopWar(const char* reason) {
     const int carsSent = g_carsSent, carsArrived = g_carsArrived;
     const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
     const int airSent = g_airSent, airLost = g_airLost, airRappelled = g_airRappelled;
+    int trSent[5], trArrived[5], trUnloaded[5], trGaveUp[5], trFall[5];
+    for (int i = 0; i < 5; ++i) {
+        trSent[i] = g_trSent[i];
+        trArrived[i] = g_trArrived[i];
+        trUnloaded[i] = g_trUnloaded[i];
+        trGaveUp[i] = g_trGaveUp[i];
+        trFall[i] = g_trFall[i];
+    }
     const int maxTier = g_escTierLogged;
     const int upgrades = g_escUpgrades;
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
@@ -2679,6 +3425,7 @@ void stopWar(const char* reason) {
     int airBlips = 0;
     const int aircraft = cleanupAircraft(&airBlips);
     blips += airBlips;
+    const int transportVeh = cleanupTransports();
 
     std::vector<Fighter> doomed;
     doomed.swap(g_fighters);
@@ -2693,6 +3440,7 @@ void stopWar(const char* reason) {
     cleanupNow(doomed);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds, cars,
          aircraft, blips, sidesReset);
+    if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
 
     if (winner >= 0 && !tie)
         logf(KEROSENE_LOG_INFO, "war ended (%s): winner faction %d (%s), duration %.0f s, deaths %d", reason,
@@ -2717,6 +3465,11 @@ void stopWar(const char* reason) {
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
          carsUnloaded);
     logf(KEROSENE_LOG_INFO, "aircraft sent %d, lost %d, rappelled %d", airSent, airLost, airRappelled);
+    for (int i = 1; i < 5; ++i) {
+        if (trSent[i] > 0 || trArrived[i] > 0 || trGaveUp[i] > 0 || trFall[i] > 0)
+            logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
+                 transportName(i), trSent[i], trArrived[i], trUnloaded[i], trGaveUp[i], trFall[i]);
+    }
     if (g_escalation)
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, weapon gives %d ok/%d failed", maxTier,
              upgrades, weaponOk, weaponFailed);
@@ -3366,6 +4119,7 @@ void tickWar(double dt) {
     updateCarWaves(dt);
     updateCars(dt);
     updateAircraft(dt);
+    updateTransports(dt);
 
     // Auto-pursuit runs at 1 Hz after the poll, so its flags are fresh for the stalemate push below.
     if (g_pursue) {
@@ -3434,6 +4188,10 @@ void KEROSENE_CALL coverInfoText(void*, char* out, uint32_t capacity) {
     std::snprintf(out, capacity, "%s", "Needs newer Kerosene");
 }
 
+void KEROSENE_CALL transportInfoText(void*, char* out, uint32_t capacity) {
+    std::snprintf(out, capacity, "%s", "Needs newer Kerosene");
+}
+
 void KEROSENE_CALL capText(void*, char* out, uint32_t capacity) {
     const int limit = worldPedLimit();
     const int eff = g_warActive && g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, limit);
@@ -3477,9 +4235,11 @@ void KEROSENE_CALL onCleanNow(void*) {
     int airBlips = 0;
     const int aircraft = cleanupAircraft(&airBlips);
     blips += airBlips;
+    const int transportVeh = cleanupTransports();
     cleanupNow(leftovers);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds, cars,
          aircraft, blips, sides);
+    if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
     note("Ped War: cleanup done.");
 }
 
@@ -3510,6 +4270,11 @@ void KEROSENE_CALL onCarWaves(void*, int32_t value) { g_carWaves = value ? 1 : 0
 void KEROSENE_CALL onCarInterval(void*, int32_t value) { g_carInterval = clampInt(value, 30, 180); }
 void KEROSENE_CALL onCarsPerWave(void*, int32_t value) { g_carsPerWave = clampInt(value, 1, 3); }
 void KEROSENE_CALL onCrewPerCar(void*, int32_t value) { g_crewPerCar = clampInt(value, 2, 4); }
+void KEROSENE_CALL onTrBoats(void*, int32_t value) { g_trBoatWaves = value ? 1 : 0; }
+void KEROSENE_CALL onTrDrops(void*, int32_t value) { g_trDropWaves = value ? 1 : 0; }
+void KEROSENE_CALL onTrPlanes(void*, int32_t value) { g_trPlaneWaves = value ? 1 : 0; }
+void KEROSENE_CALL onTrTrains(void*, int32_t value) { g_trTrainWaves = value ? 1 : 0; }
+void KEROSENE_CALL onTrMode(void*, int32_t value) { g_trMode = clampInt(value, 0, 2); }
 void KEROSENE_CALL onMaxCarsAlive(void*, int32_t value) { g_maxCarsAlive = clampInt(value, 1, 6); }
 void KEROSENE_CALL onPoliceCars(void*, int32_t value) { g_policeCars = value ? 1 : 0; }
 void KEROSENE_CALL onEscalation(void*, int32_t value) {
@@ -3563,6 +4328,7 @@ const char* const kCombatOptions[] = {"Assault", "Stand", "Cover"};
 const char* const kRoleOptions[] = {"Watching", "Join faction A", "Target"};
 const char* const kPursuitOptions[] = {"Squad", "Individual"};
 const char* const kAirModeOptions[] = {"Circle & shoot", "Land & rappel"};
+const char* const kTrModeOptions[] = {"Auto", "Cars only", "Mixed"};
 
 void buildMenus() {
     void* ctx = g_api->context;
@@ -3585,6 +4351,7 @@ void buildMenus() {
     g_safetyMenu = g_api->menu_create(ctx, "Ped War: Safety");
     g_combatMenu = g_api->menu_create(ctx, "Ped War: Combat");
     g_escMenu = g_api->menu_create(ctx, "Ped War: Escalation");
+    g_trMenu = g_api->menu_create(ctx, "Ped War: Transport");
 
     g_api->add_link(ctx, g_root, "War Zone", "Zone shape, end condition and timer.", g_zoneMenu);
     g_api->add_link(ctx, g_root, "Factions", "Who fights, how many, and how they fight.", g_factionsMenu);
@@ -3694,6 +4461,41 @@ void buildMenus() {
         }
     }
 
+    if (g_reinfMenu && g_trMenu) {
+        g_api->add_link(ctx, g_reinfMenu, "Transport", "Boats, paradrops, plane landings and trains.",
+                        g_trMenu);
+        if (hasBoatsApi())
+            saveItem(g_api->add_toggle(ctx, g_trMenu, "Boats",
+                                       "Land a boat crew at the nearest shore. Off by default.", g_trBoatWaves,
+                                       onTrBoats, nullptr));
+        else
+            g_api->add_info(ctx, g_trMenu, "Boats", "Boat transport.", transportInfoText, nullptr);
+        if (hasDropApi())
+            saveItem(g_api->add_toggle(ctx, g_trMenu, "Parachute drops",
+                                       "Drop a plane crew over the faction at tier 3 or with escalation off.",
+                                       g_trDropWaves, onTrDrops, nullptr));
+        else
+            g_api->add_info(ctx, g_trMenu, "Parachute drops", "Aircraft paradrops.", transportInfoText, nullptr);
+        if (hasPlaneApi())
+            saveItem(g_api->add_toggle(ctx, g_trMenu, "Plane landings",
+                                       "Land a plane at an airport within 600 m at tier 4 and unload. Off by default.",
+                                       g_trPlaneWaves, onTrPlanes, nullptr));
+        else
+            g_api->add_info(ctx, g_trMenu, "Plane landings", "Airport landings.", transportInfoText, nullptr);
+        if (hasTrainApi())
+            saveItem(g_api->add_toggle(ctx, g_trMenu, "Trains (experimental)",
+                                       "Spawn a train crew at a station within 300 m. Experimental: crash risk.",
+                                       g_trTrainWaves, onTrTrains, nullptr));
+        else
+            g_api->add_info(ctx, g_trMenu, "Trains (experimental)", "Train crews.", transportInfoText, nullptr);
+        saveItem(g_api->add_list(ctx, g_trMenu, "Choose transport by area",
+                                 "Auto: the most terrain-appropriate option half the time. Mixed: rotate the options.",
+                                 kTrModeOptions, 3, g_trMode, onTrMode, nullptr));
+        g_api->add_info(ctx, g_trMenu, "Limits",
+                        "Transport counts against the vehicle cap; at most one of each transport type at a time.",
+                        transportInfoText, nullptr);
+    }
+
     if (g_youMenu) {
         saveItem(g_api->add_list(ctx, g_youMenu, "Role", "Watching keeps you out of the fight; Target makes you the enemy.",
                                  kRoleOptions, 3, g_role, onRole, nullptr));
@@ -3748,6 +4550,11 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_escStartTier = clampInt(g_escStartTier, 0, std::min(2, g_escMaxTier));
     g_escMaxAir = clampInt(g_escMaxAir, 1, 2);
     g_escAirMode = clampInt(g_escAirMode, 0, 1);
+    g_trMode = clampInt(g_trMode, 0, 2);
+    g_trBoatWaves = g_trBoatWaves ? 1 : 0;
+    g_trDropWaves = g_trDropWaves ? 1 : 0;
+    g_trPlaneWaves = g_trPlaneWaves ? 1 : 0;
+    g_trTrainWaves = g_trTrainWaves ? 1 : 0;
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;
@@ -3768,6 +4575,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
             drainPending();
             drainCars();
             drainAircraft();
+            drainTransports();
             if (g_warActive && g_live) tickWar(dt);
         }, nullptr) != KEROSENE_OK)
         return KEROSENE_ERROR;
@@ -3807,9 +4615,11 @@ void addonShutdown() {
         int airBlips = 0;
         const int aircraft = cleanupAircraft(&airBlips);
         blips += airBlips;
+        const int transportVeh = cleanupTransports();
         cleanupNow(doomed);
         logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds,
              cars, aircraft, blips, sides);
+        if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
     }
     g_fighters.clear();
     g_warActive = false;
@@ -3832,7 +4642,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.3.0");
+    std::snprintf(out->version, sizeof out->version, "0.4.0");
     return KEROSENE_OK;
 }
 

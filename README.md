@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.3.0**.
+Current version: **0.4.0**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -102,6 +102,13 @@ Addons > Ped War
     Crew per car                       2-4 (default 2)
     Max cars alive                     stop sending at this many; hard cap 12 (default 3)
     Police cars                        one car per wave is law with police crew (default off)
+    Transport >
+      Boats                            boat crew landed at the nearest shore (default off)
+      Parachute drops                  plane crew dropped over the faction (default off)
+      Plane landings                   plane lands at an airport and unloads (default off)
+      Trains (experimental)            train crew at a station; crash risk (default off)
+      Choose transport by area         Auto | Cars only | Mixed (default Auto)
+      Limits                           info row; each missing API toggle shows "Needs newer Kerosene"
   You >
     Role                               Watching | Join faction A | Target (default Watching)
     Keep wanted down                   on/off (default on)
@@ -211,6 +218,57 @@ single police faction when there is one, and otherwise joins a dedicated police 
 Gang factions always use gang cars, never police cruisers. With **Faction blips** on, a car gets the same sprite
 and colour as its faction.
 
+## Transport reinforcements
+
+**Transport** (0.4.0, all toggles default **off**, needs the transport World API) plugs a non-car transport into
+the car-wave scheduler. On every vehicle wave the addon first asks the transport picker what to send; the pick
+replaces one car of that wave, so a wave can be transport-only when **Car waves** is off. Every option is
+feature-detected with `KEROSENE_API_HAS`; a toggle whose API is missing is shown as an info row reading
+`Needs newer Kerosene`, and the picker never chooses that option.
+
+The picker looks at the world around the zone centre and caches `places_near` results per war (airports within
+600 m, stations within 300 m, marinas within 400 m). The cache is refreshed when the zone moves more than 100 m.
+**Auto** takes the most terrain-appropriate option with a 50% chance and a car otherwise, **Cars only** always
+sends a car, and **Mixed** rotates through the available options.
+
+- **Boat** — `find_water_spawn` must find water 80-250 m from the zone and `find_shore` a land point within 120 m
+  of the zone. `spawn_boat_crew` creates the boat on the water surface; `boat_drive_to(beach=1)` runs it at the
+  shore point. It anchors and unloads when it is within 10 m of the target or has been below 1 m/s for 4 s
+  (`boat_anchor`, `vehicle_unload`); the crew then walks to the land point and fights. After 50 s it unloads where
+  it is if that spot is within 60 m of land, otherwise it is despawned.
+- **Parachute drop** — available at tier 3 (or with escalation off). A plane flies to the faction anchor; each crew
+  member jumps 0.7 s apart with `ped_parachute`, and `ped_parachute_state` is watched until landing (state 3).
+  Landed crew become fighters; crew that die in the drop are counted as fall deaths.
+- **Plane landing** — an airport within 600 m and tier 4 (or escalation off). The plane spawns 700 m out at 150 m
+  and gets `KEROSENE_AIR_LAND_RUNWAY` to the airport point. It unloads when speed < 2 m/s and height above ground
+  < 3 m. After 60 s it gives up: if the API supports paradrops and it is high enough, the crew jumps instead;
+  otherwise the plane is despawned.
+- **Train** (experimental, crash risk) — only with the toggle on, a station within 300 m and the train API.
+  `spawn_train_crew` is called with flags `1` (explicit confirm). The run stops with `train_speed 0` within 150 m
+  of the station or after 30 s and unloads; it gives up after 45 s.
+- **Default** — a car, exactly as before.
+
+Models come from `models_default.inc` keys:
+
+- Boats: law `lurepredator` (explicit key `0x4788466D317AC90C`), gangs `squalo`, `speeder700gt`, `dinghy`,
+  locals `dinghy`, `seashark`.
+- Planes: `dodo`, plus the four-seat or larger entries in `vehicles.txt` Planes (`shamal`, `nimbus`); the plane
+  model rotates per run.
+- Trains: `metrotrain2` and `freight`, alternating.
+
+Transport counts against the vehicle cap and its crew against the ped cap; at most one non-car transport of each
+type is active at a time. Every stop path (war stop, restart, **Clean up now**, shutdown, cancelled job) despawns
+the vehicle and any crew that was never converted.
+
+Telemetry per war, all through `api->log`:
+
+- `pedwar: transport pick <type> for faction f (reason ...)`
+- `pedwar: transport N (<type>, <model>, faction f, crew n) spawned d m from the zone`
+- state lines every 5 s while driving, and arrival/unload lines (`arrived at shore`, `over the drop zone`,
+  `touched down and stopped`, `stopping at the station`, `unloaded k/n at the fight`)
+- the summary adds one line per type used: `transport <type>: sent a, arrived b, unloaded c, gave up d, fall
+  deaths e`.
+
 ## Escalation
 
 **Escalation** (default **off**) raises the war's equipment on a timer. The tier is
@@ -271,6 +329,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   gang/model names chosen for each faction, each faction's sector angle plus anchor distance, and, with cover on,
   the enemy faction anchor each faction faces (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
   Sector angles are normalised to 0-360 before they are logged and used.
+- Transport: the pick line, spawn, state, arrival/unload and summary lines listed under
+  **Transport reinforcements**.
 - Spawn batches: `pedwar: faction f spawned k, centroid d m from zone (o m off anchor, spread s m), cover requested|off`,
   where centroid and spread come from that batch's real `ped_info` positions and cover is only the *request* (the
   addon cannot see which method the engine used). Any attempt landing within 1.5 m of another living ped this war
@@ -308,6 +368,14 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   engine's Basic/medium/Heavy `ped_arm_set` loadout for their tier, so exact per-tier guns need the newer header.
 - **Aircraft:** need `spawn_air_crew`, `air_task`, `ped_rappel` and `entity_height_above_ground`. Without them
   the aircraft rows show a requirement row and no aircraft are sent; everything else still runs.
+- **Transport:** boats need `find_water_spawn`, `find_shore`, `spawn_boat_crew`, `boat_drive_to` and `boat_anchor`;
+  drops need the aircraft calls plus `ped_parachute`/`ped_parachute_state`; landings also need
+  `KEROSENE_AIR_LAND_RUNWAY`; trains need `spawn_train_crew`, `train_speed` and `places_near`. Each missing
+  dependency turns its toggle into a `Needs newer Kerosene` info row. Trains are experimental: the API creates a
+  mission train and checks `_HAS_TRAIN_LOADED` and `_IS_ENTITY_ON_TRAIN_TRACK`, but the game build can still
+  crash on a spawned train, so the toggle is off by default and the addon logs each train step before calling it.
+- **Plane seats:** `vehicles.txt` carries no seat-count metadata, so the >=4-seat plane list (`dodo`, `shamal`,
+  `nimbus`) is the game-knowledge subset of its Planes category rather than a data-driven filter.
 - **Crew models:** `spawn_vehicle_crew` picks the crew model from a world category, so car crew are the game's
   law/gang/ambient models for the faction type rather than the exact faction ped list used on foot.
 - **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on

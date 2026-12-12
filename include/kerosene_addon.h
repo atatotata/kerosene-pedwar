@@ -185,7 +185,7 @@ typedef struct KeroSpawnQuery {
                               * handle when set, otherwise the player. Only read when the struct size covers it. */
 } KeroSpawnQuery;
 
-enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1 };
+enum { KEROSENE_SPAWN_FOOT = 0, KEROSENE_SPAWN_ROAD = 1, KEROSENE_SPAWN_WATER = 2 };
 enum { KEROSENE_SPAWN_AVOID_ROAD = 1, KEROSENE_SPAWN_AVOID_ROOF = 2,
        KEROSENE_SPAWN_OUT_OF_SIGHT = 4, KEROSENE_SPAWN_NEAR_COVER = 8,
        KEROSENE_SPAWN_USE_PLACEMENT = 16,
@@ -206,6 +206,18 @@ typedef struct KeroVehicleInfoV1 {
 } KeroVehicleInfoV1;
 
 enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
+
+/* A known place from data/mapmarkers.txt + data/locations.txt, returned by places_near. */
+typedef struct KeroPlace {
+    uint32_t size;
+    uint32_t kind;      /* KEROSENE_PLACE_* */
+    KeroVec3 pos;
+    float heading;
+    char name[48];
+} KeroPlace;
+
+enum { KEROSENE_PLACE_AIRPORT = 0, KEROSENE_PLACE_MARINA = 1, KEROSENE_PLACE_HELIPAD = 2,
+       KEROSENE_PLACE_STATION = 3 };
 
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
@@ -441,10 +453,48 @@ typedef struct KeroseneApiV1 {
     int32_t(KEROSENE_CALL* ped_rappel)(void* ctx, KeroHandle ped);
     /* This build's GET_ENTITY_HEIGHT_ABOVE_GROUND for any entity, or -1 when the native is missing or faulted. */
     float(KEROSENE_CALL* entity_height_above_ground)(void* ctx, KeroHandle entity);
+
+    /* ---- Transport World API (ABI 1.2, appended after entity_height_above_ground) ---------------- */
+    /* Worker only. Finds a water point (GET_WATER_HEIGHT > groundZ + 1.5) in a seeded ring
+     * [min_radius, max_radius] around query->centre; out z = water surface. Honours seed, min_separation,
+     * OUT_OF_SIGHT. Returns KEROSENE_OK or KEROSENE_ERROR (no water). */
+    int32_t(KEROSENE_CALL* find_water_spawn)(void* ctx, const KeroSpawnQuery* query, KeroVec3* out_pos,
+                                             float* out_heading);
+    /* Worker only. Finds a shore point: land within 6 m of water, nearest to `toward`, searched within max_d
+     * of `from`. out_land = point on land, out_water = approach point on water. */
+    int32_t(KEROSENE_CALL* find_shore)(void* ctx, KeroVec3 from, KeroVec3 toward, float max_d, KeroVec3* out_land,
+                                       KeroVec3* out_water);
+    /* Worker only. Like spawn_vehicle_crew but for boats: create at `at` (z = water surface + 0.3), no ground
+     * snap, no onGroundProperly, mission entity, engine on. Rejects non-boats with KEROSENE_BAD_ARG. Returns
+     * the crew count, or KEROSENE_ERROR with *out_vehicle = 0. */
+    int32_t(KEROSENE_CALL* spawn_boat_crew)(void* ctx, uint64_t model, KeroVec3 at, float heading, uint32_t crew,
+                                            uint32_t category, KeroHandle* out_vehicle, KeroHandle* out_peds,
+                                            uint32_t peds_cap);
+    /* Boat steering on an owned boat: drive to `at`; beach = ignore land probes + disable avoidance so it can
+     * run aground at the shore; anchor when stopped. */
+    int32_t(KEROSENE_CALL* boat_drive_to)(void* ctx, KeroHandle boat, KeroVec3 at, float speed, int32_t beach);
+    int32_t(KEROSENE_CALL* boat_anchor)(void* ctx, KeroHandle boat, int32_t on);
+    /* Owned ped (not in a vehicle or in an owned aircraft): leave the vehicle if seated, then TASK_PARACHUTE +
+     * FORCE_PED_TO_OPEN_PARACHUTE; gives a parachute item first if a hash exists in the build. */
+    int32_t(KEROSENE_CALL* ped_parachute)(void* ctx, KeroHandle ped);
+    /* GET_PED_PARACHUTE_STATE (-1 none, 0 free fall, 1 deploying, 2 gliding, 3 landing). */
+    int32_t(KEROSENE_CALL* ped_parachute_state)(void* ctx, KeroHandle ped);
+    /* Known places from data/mapmarkers.txt + data/locations.txt. kind: KEROSENE_PLACE_*. Fills up to cap
+     * entries sorted by distance from `from` within max_d. Returns count. UI or worker. */
+    int32_t(KEROSENE_CALL* places_near)(void* ctx, uint32_t kind, KeroVec3 from, float max_d, KeroPlace* out,
+                                        uint32_t cap);
+    /* EXPERIMENTAL train: worker only. Creates `model` at the nearest station point or `at`,
+     * SET_MISSION_TRAIN_COORDS, waits for _HAS_TRAIN_LOADED, checks _IS_ENTITY_ON_TRAIN_TRACK, seats crew in
+     * the first carriage. Off unless flags & 1. Returns crew count or KEROSENE_ERROR. */
+    int32_t(KEROSENE_CALL* spawn_train_crew)(void* ctx, uint64_t model, KeroVec3 at, uint32_t crew,
+                                             uint32_t category, uint32_t flags, KeroHandle* out_train,
+                                             KeroHandle* out_peds, uint32_t peds_cap);
+    int32_t(KEROSENE_CALL* train_speed)(void* ctx, KeroHandle train, float speed);  /* cruise + current speed */
 } KeroseneApiV1;
 
 /* Modes for air_task. */
-enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3 };
+enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3,
+       KEROSENE_AIR_LAND_RUNWAY = 4 };  /* planes only: TASK_PLANE_MISSION mission 20 to a runway point */
 
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInfoFn)(KeroseneAddonInfoV1* out);
 typedef int32_t(KEROSENE_CALL* KeroseneAddonInitFn)(const KeroseneApiV1* api);
