@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.2.3**.
+Current version: **0.3.0**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -61,6 +61,16 @@ Addons > Ped War
     Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
     Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
     Pursuit                            Squad | Individual (default Squad)
+  Escalation >
+    Escalation                         raise weapons and vehicles over time (default off)
+    Step every                         minutes per tier, 1-10 (default 2)
+    Max tier                           highest tier reached, 1-4 (default 4)
+    Start tier                         tier the war starts at, 0-2 (default 0)
+    Upgrade existing fighters          re-arm living fighters when the tier rises (default on)
+    Aircraft                           send a helicopter on every other car wave (default off;
+                                       needs the air World API)
+    Max aircraft                       1-2 alive at once (default 1)
+    Aircraft behaviour                 Circle & shoot | Land & rappel (default Circle & shoot)
   Reinforcements >
     Foot waves                         on/off (default off)
     Wave interval                      20-120 s
@@ -181,6 +191,44 @@ single police faction when there is one, and otherwise joins a dedicated police 
 Gang factions always use gang cars, never police cruisers. With **Faction blips** on, a car gets the same sprite
 and colour as its faction.
 
+## Escalation
+
+**Escalation** (default **off**) raises the war's equipment on a timer. The tier is
+`min(Max tier, Start tier + floor(elapsed / step))`, where step is **Step every** minutes, so the war opens at
+**Start tier** and climbs one tier per step until it reaches **Max tier**. Each change logs
+`pedwar: escalation tier N (weapons X, vehicles Y)` and notifies once.
+
+Weapons are given with `ped_give_weapon` on the worker fiber (32-bit joaat hashes). Each fighter gets a T0
+sidearm plus a primary from its tier:
+
+- **T0** pistol, Klose K17, machete, baseball bat
+- **T1** SMG, combat SMG, pump shotgun, combat shotgun
+- **T2** assault rifle, KZ-59, carbine, Duke 556
+- **T3** machine gun, LMG 6, combat MG, heavy sniper, sniper
+- **T4** rocket launcher, H-AT RPG, GLR40, frag, Molotov
+
+Police skew to rifles at T1-2 and gangs to SMGs/shotguns; at T4 about one fighter in four gets an explosive and
+the rest a T3 heavy. If the running Kerosene has no `ped_give_weapon`, arming falls back to
+`ped_arm_set`: T0-1 Basic, T2 medium, T3-4 Heavy. **Upgrade existing fighters** re-arms the living on each tier
+change through batched worker jobs (at most six peds per job, one job per tick) and logs how many were queued.
+
+Car waves draw from the faction's current tier, falling back to a lower tier's list when a tier has none:
+
+- **Gangs** — T0 emperor/primo/stanier, T1 buccaneer/tulip/dominator, T2+ burrito/rumpo
+- **Police** — T0 lowline/stanierg2, T1 buffalo6/granger, T2 riot/apc, T3 patriot/brigade/stockade; one rhino
+  at most per war, T4 only
+- **Locals** — T0 minivan, T1+ baller2
+
+**Aircraft** (default **off**, needs `spawn_air_crew`, `air_task`, `ped_rappel` and
+`entity_height_above_ground`) sends a helicopter instead of a car on every other car wave once the tier is 3
+for police or 4 for gangs. At most **Max aircraft** are alive; each counts against the 12-vehicle limit and its
+crew against the ped cap. A crew is a pilot and two gunners spawned 150-250 m out at 70 m altitude in the
+faction's sector. **Circle & shoot** orbits the nearest enemy centroid at 50 m radius and 40 m altitude,
+re-issuing `air_task` every 10 s and ordering passengers to fight the nearest enemy. **Land & rappel** lands
+near the faction anchor, rappels each passenger below 40 m (or after 15 s) and turns them into ordinary
+fighters, then circles. An aircraft whose pilot dies, or that sits below 2 m for 10 s while not landing, is
+removed. Stop paths despawn aircraft along with cars.
+
 ## World-ped cap
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
@@ -198,7 +246,8 @@ logged, and it is not retried.
 Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook.log` can be filtered:
 
 - War start: settings (intensity, factions, formation, style, role, radius, mode, end condition, duration,
-  waves, max alive, max total, cap, spawn near cover on/off, `pursue on/off (squad|individual, engage N m)`), the
+  waves, max alive, max total, cap, spawn near cover on/off, `pursue on/off (squad|individual, engage N m)`,
+  `escalation on (step N min, tier s->max, upgrade on, aircraft on/off)`), the
   gang/model names chosen for each faction, each faction's sector angle plus anchor distance, and, with cover on,
   the enemy faction anchor each faction faces (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
   Sector angles are normalised to 0-360 before they are logged and used.
@@ -209,26 +258,36 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent, the player's wanted
-  level, and `pursuing P, engaged E`.
+  level, `pursuing P, engaged E`, and, with escalation on, `tier T`. Each live aircraft logs
+  `pedwar: air N alt a m dist d m pilot ok/dead`.
 - Once per war: why the first wave had no room (`pedwar: wave skipped: alive a/max m, owned o/cap c`). Each
   stalemate push logs `pedwar: stalemate push #n after s s without deaths`.
 - Cars: `car wave N: k car(s) for faction f`, one line per spawn (`car N (<model>, faction f, crew c) spawned
   on road node d m from zone`), the driver gate (`car N: driver ok|none after s`), state transitions, a
   `car N: arrival d m to goal` line every 5 s while driving, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
+- Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
+  `pedwar: escalation upgrade: re-arming N fighters for tier T` when existing fighters are upgraded.
+- Aircraft (0.3.0): one line per spawn (`pedwar: air N (<model>, faction f) spawned at d m, alt a m`), a
+  `pedwar: air N: lost (...)` line when one is removed, a rappel line, and the 5 s status line above.
 - War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
-  `cars sent/arrived/gave up/unloaded`, `near cover: on|off`, `pursuit orders N, fights started M`, plus
-  `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
+  `cars sent/arrived/gave up/unloaded`, `aircraft sent S, lost L, rappelled R`, `near cover: on|off`,
+  `pursuit orders N, fights started M`, and with escalation on `max tier T, upgrades U, weapon gives ok/failed`,
+  plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
 - Pursuit (0.2.3): `pedwar: pursuit: faction f -> faction g (d m)` once per target change and
   `pedwar: pursuit cooldown faction f target g Ns (n failures)` once per cooldown.
 - Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with
-  peds, cars, blips and sides reset.
+  peds, cars, aircraft, blips and sides reset.
 
 ## Known limits / World API gaps
 
 - **Vehicles:** car waves need the World API vehicle extension (`find_road_spawn`, `road_node_toward`,
   `vehicle_prepare`, `vehicle_drive_to_ex`, `vehicle_wander`, `vehicle_info`, `vehicle_unload`). On a Kerosene
   without it the car rows are replaced by `Needs Kerosene with vehicle World API` and car waves never run.
+- **Weapons:** escalation uses `ped_give_weapon` when the World API has it; without it fighters fall back to the
+  engine's Basic/medium/Heavy `ped_arm_set` loadout for their tier, so exact per-tier guns need the newer header.
+- **Aircraft:** need `spawn_air_crew`, `air_task`, `ped_rappel` and `entity_height_above_ground`. Without them
+  the aircraft rows show a requirement row and no aircraft are sent; everything else still runs.
 - **Crew models:** `spawn_vehicle_crew` picks the crew model from a world category, so car crew are the game's
   law/gang/ambient models for the faction type rather than the exact faction ped list used on foot.
 - **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on
