@@ -49,7 +49,8 @@ Addons > Ped War
   Factions >
     Formation                          Gangs | Gangs vs Police | Random
     Factions                           2-4
-    Use locals                         ambient local models instead of gang members (default off)
+    Use locals                         ambient local models instead of gang members; each faction gets
+                                       its own subset (default off)
     Include animals                    extra hostile animal pack (default off)
     Combat style                       Assault | Stand | Cover
   Reinforcements >
@@ -69,7 +70,7 @@ Addons > Ped War
     Faction blips                      on/off (default off)
   Safety >
     Clean up now                       despawn everything this addon owns
-    Max total peds                     safety cap (default 40, World API cap 48)
+    Max total peds                     cap on peds owned at once (default 40, World API cap 48)
     World ped cap                      info row: effective cap after Kerosene's world-ped limit
 ```
 
@@ -89,8 +90,11 @@ Addons > Ped War
   flee. The nearest enemy is refreshed every 3 s. Stand and Cover map to `KEROSENE_COMBAT_STAND` and
   `KEROSENE_COMBAT_COVER_HOLD`. Per-ped accuracy is randomised: 60-75 for Assault and Cover, 45-55 for Stand.
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
-- Stalemate push: if 10 s pass without a death and total HP barely moves, every other fighter of each side
-  is sent toward the enemy centroid.
+- Stalemate push: if 15 s pass without a death and total HP drops less than 5% over that window, half of each
+  faction is sent 60% of the way toward the nearest enemy faction's centroid and then told to fight; pushes are
+  at least 12 s apart.
+- Dead fighters keep their body for 8 s, then a batched worker job despawns the corpse so its world-ped slot is
+  free again (the game counts dead owned peds against the cap).
 - End conditions stop the war and despawn every owned ped and car; so do Stop War, Clean up now, Effects Off
   and addon shutdown. Every one of those paths reports the same `pedwar: cleanup removed P peds, C cars,
   B blips, S sides reset` line. `Keep wanted down` calls `wanted_clear` at most once a second, only when the
@@ -130,10 +134,13 @@ same sprite and colour as its faction.
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
 compiled constant is treated as the live limit. At war start Ped War picks `effective cap = min(Max total,
-48)` and clamps the initial deployment and every reinforcement wave to it; the dead still hold a slot until
-despawned, so the cap counts owned peds, not just alive ones. When a setting exceeds the cap it logs
-`pedwar: capped by Kerosene limit 48`. The effective cap is shown on **Safety > World ped cap**. If a spawn
-still returns `KEROSENE_LIMIT`, that wave stops, a single warning is logged, and it is not retried.
+48)`; **Max total peds** therefore means "peds owned at once". The initial deployment and every reinforcement
+wave are clamped to it. Dead fighters are despawned by a batched worker job 8 s after death, so their world-ped
+slots come back and a wave's room is `min(max alive - alive, cap - owned live)`, where owned live excludes
+despawned peds. When a setting exceeds the cap it logs `pedwar: capped by Kerosene limit 48`, and the first wave
+that has no room logs `pedwar: wave skipped: alive a/max m, owned o/cap c`. The effective cap is shown on
+**Safety > World ped cap**. If a spawn still returns `KEROSENE_LIMIT`, that wave stops, a single warning is
+logged, and it is not retried.
 
 ## Logging
 
@@ -145,6 +152,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent and the player's wanted
   level.
+- Once per war: why the first wave had no room (`pedwar: wave skipped: alive a/max m, owned o/cap c`). Each
+  stalemate push logs `pedwar: stalemate push #n after s s without deaths`.
 - Cars: `car wave N: k car(s) for faction f`, one line per spawn (`car N (<model>, faction f, crew c) spawned
   on road node d m from zone`), state transitions, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
