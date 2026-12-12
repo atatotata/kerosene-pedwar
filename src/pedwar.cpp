@@ -44,6 +44,9 @@ int g_role = 0;            // 0 watching, 1 join faction A, 2 target
 int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at start
 int g_blips = 0;           // faction blips on/off
 int g_spawnCover = 0;      // prefer spawn points with line-of-sight cover from the nearest enemy (0.2.2)
+int g_pursue = 0;          // auto-pursuit of enemies that spawn too far or go idle (0.2.3)
+int g_engageRange = 35;    // metres: stop chasing and fight inside this (20..80)
+int g_pursuitMode = 0;     // 0 squad (faction picks a target), 1 individual (each fighter its own)
 
 // Vehicle reinforcement settings (0.2, off by default).
 int g_carWaves = 0;        // vehicle waves on/off
@@ -132,6 +135,7 @@ std::atomic<bool> g_spawnFailed{false};
 std::atomic<unsigned> g_warEpoch{0};
 
 KeroMenu g_root = 0, g_zoneMenu = 0, g_factionsMenu = 0, g_reinfMenu = 0, g_youMenu = 0, g_safetyMenu = 0;
+KeroMenu g_combatMenu = 0;
 KeroItem g_startItem = 0;
 
 uint32_t g_sides[kSideCount] = {0, 0, 0, 0, 0};
@@ -149,6 +153,9 @@ struct Fighter {
     int blip = 0;
     float hp = 0.f;
     KeroVec3 pos{};
+    bool inVehicle = false;    // read from ped_info each poll
+    double lastActivity = 0.0; // last HP drop or nearby death: 8 s idle detection for pursuit (0.2.3)
+    bool pursuing = false;     // ordered to close the distance this pursuit tick; stalemate push skips these
 };
 
 std::vector<Fighter> g_fighters;
@@ -201,6 +208,51 @@ int g_effectiveCap = 0;       // min(Max total, Kerosene world-ped limit) chosen
 int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
 bool g_waveSkipLogged = false;
 bool g_coverHintLogged = false;
+
+// ---- pursuit state (0.2.3) ----------------------------------------------------------------------
+// Auto-pursuit gets out-of-range or idle fighters moving toward the enemy, modelled on Bodyguards'
+// pursuit: a per-(faction,target) failure memo with escalating cooldowns, and an episode that counts a
+// failure only when a 6 s window makes under 3 m of progress. Orders are capped per tick and the
+// starting faction rotates so no faction starves the budget.
+constexpr int kPursuitMemo = 16;
+constexpr int kPursuitBudget = 12;       // ped_go_to + ped_fight orders per tick per war
+constexpr double kPursuitReissue = 3.0;  // re-issue a chase order this often while still far
+constexpr double kPursuitStall = 6.0;    // failure check window
+constexpr float kPursuitProgress = 3.0f; // metres of closing that counts as progress in that window
+constexpr double kPursuitBurst = 15.0;   // failures within this window are one burst
+constexpr double kPursuitDecay = 60.0;   // a target retried this long after a cooldown starts fresh
+constexpr double kPursuitIdle = 8.0;     // no HP drop / nearby death this long: idle
+constexpr int kPursuitRoster = 64;       // on-foot member scratch list (max owned peds is 48)
+
+struct PursuitMemo {
+    int faction = -1;
+    int target = -1;
+    double until = 0.0;       // cooldown ends here
+    double lastFailure = 0.0; // last failure counted in the burst window
+    int failures = 0;
+};
+struct PursuitEpisode {
+    bool active = false;
+    bool seen = false;
+    int faction = -1;
+    int target = -1;
+    double lastCheck = 0.0;
+    float checkDist = 1e9f;  // distance at the last 6 s check
+};
+struct FactionPursuit {
+    int target = -1;
+    KeroHandle targetPed{};
+    double reissue = 0.0;  // accumulates until a fresh chase order is due
+};
+PursuitMemo g_pursueMemo[kPursuitMemo];
+PursuitEpisode g_pursueEpisode[kPursuitMemo];
+FactionPursuit g_pursuit[kSideCount];
+double g_pursueTimer = 0.0;
+int g_pursuitCursor = 0;
+int g_pursuitOrders = 0;   // go_to + fight orders issued this war
+int g_pursuitFights = 0;   // ped_fight orders issued by pursuit this war
+int g_pursuingCount = 0;   // fighters closing the distance, for the 5 s telemetry
+int g_engagedCount = 0;    // fighters in engage range this tick
 
 // ---- vehicle wave state (0.2) -------------------------------------------------------------------
 // A car wave is a small state machine per car. Worker jobs only find road nodes and spawn; the tick settles,
@@ -537,6 +589,7 @@ const char* formationName() {
 const char* styleName() { return g_combatStyle == 1 ? "Stand" : (g_combatStyle == 2 ? "Cover" : "Assault"); }
 const char* roleName() { return g_role == 1 ? "Join faction A" : (g_role == 2 ? "Target" : "Watching"); }
 const char* modeName() { return g_zoneMode == 1 ? "Follow player" : "Fixed at start"; }
+const char* pursuitModeName() { return g_pursuitMode == 1 ? "individual" : "squad"; }
 const char* endName() { return g_endCondition == 1 ? "Last standing" : (g_endCondition == 2 ? "Endless" : "Timer"); }
 
 int factionAlive(int faction) {
@@ -1774,6 +1827,18 @@ void startWar() {
     g_carWavesSent = 0;
     g_carTimer = 0.0;
     g_carLimitHit = false;
+    // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
+    for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
+    for (int i = 0; i < kPursuitMemo; ++i) {
+        g_pursueMemo[i] = PursuitMemo{};
+        g_pursueEpisode[i] = PursuitEpisode{};
+    }
+    g_pursueTimer = 0.0;
+    g_pursuitCursor = 0;
+    g_pursuitOrders = 0;
+    g_pursuitFights = 0;
+    g_pursuingCount = 0;
+    g_engagedCount = 0;
     g_carJobs = 0;
     g_carReserve = 0;
     g_spawnSerial = 0;
@@ -1825,6 +1890,8 @@ void startWar() {
          intensityName(), g_planCount, formationName(), styleName(), roleName(), g_radius, modeName(), endName(),
          g_duration, g_waves ? "on" : "off", g_waveInterval, g_waveSize, g_effectiveMaxAlive, g_maxTotal,
          g_effectiveCap);
+    logf(KEROSENE_LOG_INFO, "pursue %s (%s, engage %d m)", g_pursue ? "on" : "off", pursuitModeName(),
+         g_engageRange);
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
          g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
          g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
@@ -1958,6 +2025,7 @@ void stopWar(const char* reason) {
          g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
          carsUnloaded);
+    logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
 
@@ -2056,6 +2124,15 @@ void recordDeath(int faction) {
     g_lastDeathTime = g_elapsed;
 }
 
+// A death this close means these fighters were in the fight: reset their idle clock so pursuit does not
+// pull them away from an ongoing exchange.
+void markCombatActivityNear(const KeroVec3& at) {
+    for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned) continue;
+        if (dist3(f.pos, at) <= float(g_engageRange)) f.lastActivity = g_elapsed;
+    }
+}
+
 void pollFighters() {
     for (Fighter& f : g_fighters) {
         KeroPedInfoV1 info{};
@@ -2076,12 +2153,15 @@ void pollFighters() {
         }
         if (rc != KEROSENE_OK) continue;
         f.pos = info.pos;
+        f.inVehicle = info.in_vehicle != 0;
+        if (f.alive && float(info.health) < f.hp - 0.5f) f.lastActivity = g_elapsed;
         f.hp = float(info.health);
         if (f.alive && !info.alive) {
             f.alive = false;
             f.hp = 0.f;
             f.deadSince = g_elapsed;
             recordDeath(f.faction);
+            markCombatActivityNear(f.pos);
             removeBlip(f);
         }
     }
@@ -2131,6 +2211,7 @@ void pushFaction(int faction) {
         if (g_fighters[i].faction == faction && g_fighters[i].alive && !g_fighters[i].despawned) members.push_back(i);
     for (size_t k = 0; k < members.size(); k += 2) {
         Fighter& f = g_fighters[members[k]];
+        if (f.pursuing) continue;  // pursuit already moved it; the stalemate push skips it
         KeroVec3 point{};
         point.x = f.pos.x + (target.x - f.pos.x) * 0.6f;
         point.y = f.pos.y + (target.y - f.pos.y) * 0.6f;
@@ -2149,6 +2230,264 @@ void stalematePush() {
     const double without = g_elapsed - g_lastDeathTime;
     logf(KEROSENE_LOG_INFO, "stalemate push #%d after %.0f s without deaths", g_pushes,
          without < 0.0 ? 0.0 : without);
+}
+
+// ---- pursuit (0.2.3) ----------------------------------------------------------------------------
+float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr) {
+    float best = 1e9f;
+    int bf = -1;
+    for (const Fighter& o : g_fighters) {
+        if (!o.alive || o.despawned) continue;
+        if (!areEnemies(f.faction, o.faction)) continue;
+        const float d = dist3(f.pos, o.pos);
+        if (d < best) { best = d; bf = o.faction; }
+    }
+    if (factionOut) *factionOut = bf;
+    return best;
+}
+
+PursuitMemo* pursueMemoFor(int faction, int target) {
+    for (PursuitMemo& m : g_pursueMemo)
+        if (m.faction == faction && m.target == target) return &m;
+    return nullptr;
+}
+bool pursueCooling(int faction, int target, double now) {
+    PursuitMemo* m = pursueMemoFor(faction, target);
+    return m && m->until > now;
+}
+void rememberPursuit(int faction, int target, double now) {
+    PursuitMemo* carry = pursueMemoFor(faction, target);
+    const bool burst = carry && now - carry->lastFailure <= kPursuitBurst;
+    int failures = carry ? carry->failures : 0;
+    if (!burst) {
+        if (carry && carry->until < now - kPursuitDecay) failures = 0;
+        ++failures;
+    }
+    const double cooldown = failures >= 3 ? 90.0 : failures == 2 ? 45.0 : 20.0;
+    PursuitMemo* slot = carry;
+    if (!slot) {
+        slot = &g_pursueMemo[0];
+        for (PursuitMemo& m : g_pursueMemo) {
+            if (m.until <= now) { slot = &m; break; }
+            if (m.until < slot->until) slot = &m;
+        }
+    }
+    slot->faction = faction;
+    slot->target = target;
+    slot->until = now + cooldown;
+    slot->lastFailure = now;
+    slot->failures = failures;
+    logf(KEROSENE_LOG_INFO, "pursuit cooldown faction %d target %d %.0f s (%d failures)", faction, target,
+         cooldown, failures);
+}
+
+PursuitEpisode* pursueEpisodeFor(int faction, int target) {
+    for (PursuitEpisode& e : g_pursueEpisode)
+        if (e.active && e.faction == faction && e.target == target) return &e;
+    return nullptr;
+}
+PursuitEpisode* beginEpisode(int faction, int target, double now, float d) {
+    PursuitEpisode* e = pursueEpisodeFor(faction, target);
+    if (e) { e->seen = true; return e; }
+    e = nullptr;
+    for (PursuitEpisode& s : g_pursueEpisode)
+        if (!s.active) { e = &s; break; }
+    if (!e) e = &g_pursueEpisode[0];
+    *e = PursuitEpisode{};
+    e->active = true;
+    e->seen = true;
+    e->faction = faction;
+    e->target = target;
+    e->lastCheck = now;
+    e->checkDist = d;
+    logf(KEROSENE_LOG_INFO, "pursuit: faction %d -> faction %d (%.0f m)", faction, target, double(d));
+    return e;
+}
+
+// One 1 Hz pass. Orders are budgeted and the starting faction rotates, so the work spreads across
+// ticks instead of favouring faction 0 every second.
+void pursuitPass(double dt) {
+    if (!g_pursue || !g_warActive || !g_api) return;
+    const double now = g_elapsed;
+    const float engage = float(g_engageRange);
+
+    for (Fighter& f : g_fighters) f.pursuing = false;
+    g_pursuingCount = 0;
+    g_engagedCount = 0;
+    for (PursuitEpisode& e : g_pursueEpisode) e.seen = false;
+
+    // Faction list this war, animals included.
+    int factions[kMaxFactions + 1];
+    int factionCount = 0;
+    for (int i = 0; i < g_planCount; ++i) factions[factionCount++] = i;
+    if (g_animalCount > 0) factions[factionCount++] = kAnimalFaction;
+
+    struct PairDist { int faction; int target; float dist; };
+    PairDist pairs[kPursuitMemo];
+    int pairCount = 0;
+    const auto notePair = [&](int faction, int target, float d) {
+        for (int i = 0; i < pairCount; ++i)
+            if (pairs[i].faction == faction && pairs[i].target == target) {
+                if (d < pairs[i].dist) pairs[i].dist = d;
+                return;
+            }
+        if (pairCount < kPursuitMemo) pairs[pairCount++] = PairDist{faction, target, d};
+    };
+
+    int orders = 0;
+    const int start = factionCount > 0 ? (g_pursuitCursor++ % factionCount) : 0;
+    for (int oi = 0; oi < factionCount; ++oi) {
+        const int faction = factions[(start + oi) % factionCount];
+        if (factionAlive(faction) <= 0) continue;
+        KeroVec3 own{};
+        if (!factionCentroid(faction, own)) continue;
+
+        FactionPursuit& fp = g_pursuit[faction];
+        fp.reissue += dt;
+        bool reissue = fp.reissue >= kPursuitReissue;
+
+        // Gather on-foot living members.
+        int members[kPursuitRoster];
+        int memberCount = 0;
+        for (size_t i = 0; i < g_fighters.size() && memberCount < kPursuitRoster; ++i) {
+            const Fighter& f = g_fighters[i];
+            if (f.faction != faction || !f.alive || f.despawned || f.inVehicle) continue;
+            members[memberCount++] = int(i);
+        }
+        if (memberCount == 0) continue;
+        if (reissue) fp.reissue = 0.0;
+
+        // Squad target: nearest enemy faction's nearest ped. Individual: chosen per fighter.
+        int squadTarget = -1;
+        KeroHandle squadPed{};
+        KeroVec3 squadPos{};
+        if (g_pursuitMode == 0) {
+            float best = 1e9f;
+            for (int j = 0; j < factionCount; ++j) {
+                const int other = factions[j];
+                if (other == faction || !areEnemies(faction, other)) continue;
+                if (factionAlive(other) <= 0 || pursueCooling(faction, other, now)) continue;
+                KeroVec3 c{};
+                if (!factionCentroid(other, c)) continue;
+                const float d = dist3(own, c);
+                if (d < best) { best = d; squadTarget = other; }
+            }
+            if (squadTarget >= 0) {
+                float bestPed = 1e9f;
+                for (const Fighter& o : g_fighters) {
+                    if (!o.alive || o.despawned || o.faction != squadTarget) continue;
+                    const float d = dist3(own, o.pos);
+                    if (d < bestPed) { bestPed = d; squadPed = o.h; squadPos = o.pos; }
+                }
+            }
+            if (squadTarget != fp.target && squadTarget >= 0) reissue = true;  // fresh target chases now
+            fp.target = squadTarget;
+            fp.targetPed = squadPed;
+        }
+
+        // Cover style keeps about a quarter of the faction (at least one) as anchors holding the line.
+        bool anchor[kPursuitRoster] = {};
+        if (g_pursuitMode == 0 && g_combatStyle == 2 && memberCount > 0) {
+            const KeroVec3 holdAt = faction < kMaxFactions ? g_anchor[faction] : g_zoneCentre;
+            const int anchorCount = std::max(1, (memberCount + 3) / 4);
+            int chosen[kPursuitRoster] = {};
+            for (int a = 0; a < anchorCount; ++a) {
+                int pick = -1;
+                float pickD = 1e9f;
+                for (int mi = 0; mi < memberCount; ++mi) {
+                    if (chosen[mi]) continue;
+                    const float d = dist3(g_fighters[members[mi]].pos, holdAt);
+                    if (d < pickD) { pickD = d; pick = mi; }
+                }
+                if (pick < 0) break;
+                chosen[pick] = 1;
+                anchor[pick] = true;
+            }
+        }
+
+        if (g_pursuitMode == 0 && squadTarget < 0) continue;  // every enemy faction is cooling
+
+        for (int mi = 0; mi < memberCount; ++mi) {
+            if (anchor[mi]) continue;
+            Fighter& f = g_fighters[members[mi]];
+            const float nearest = nearestEnemyDistance(f);
+            const bool idle = nearest > engage || (now - f.lastActivity) >= kPursuitIdle;
+            if (!idle) continue;
+
+            int tFac = -1;
+            KeroHandle tPed{};
+            KeroVec3 tPos{};
+            if (g_pursuitMode == 0) {
+                tFac = squadTarget;
+                tPed = squadPed;
+                tPos = squadPos;
+            } else {
+                float best = 1e9f;
+                for (const Fighter& o : g_fighters) {
+                    if (!o.alive || o.despawned) continue;
+                    if (!areEnemies(faction, o.faction)) continue;
+                    if (pursueCooling(faction, o.faction, now)) continue;
+                    const float d = dist3(f.pos, o.pos);
+                    if (d < best) { best = d; tFac = o.faction; tPed = o.h; tPos = o.pos; }
+                }
+                if (tFac < 0) continue;  // every nearby enemy faction is cooling
+            }
+            if (!handleValid(tPed)) continue;
+
+            const float d = dist3(f.pos, tPos);
+            notePair(faction, tFac, d);
+            if (d <= engage) {
+                ++g_engagedCount;
+                if (orders < kPursuitBudget) {
+                    g_api->ped_fight(g_api->context, f.h, tPed);
+                    ++orders;
+                    ++g_pursuitOrders;
+                    ++g_pursuitFights;
+                    // Assault/Cover as selected; Cover keeps the ped using cover once it is close.
+                    g_api->ped_combat_style(g_api->context, f.h, combatPreset());
+                }
+            } else {
+                ++g_pursuingCount;
+                f.pursuing = true;
+                if (reissue && orders < kPursuitBudget) {
+                    // Standoff point engaged-range short of the target, with a +/-6 m lateral spread so
+                    // members don't walk single-file.
+                    float dx = f.pos.x - tPos.x, dy = f.pos.y - tPos.y;
+                    float len = std::sqrt(dx * dx + dy * dy);
+                    if (len < 0.5f) { dx = 1.f; dy = 0.f; len = 1.f; }
+                    const float ux = dx / len, uy = dy / len;
+                    const float lateral = float((mi % 3) - 1) * 6.f;
+                    KeroVec3 point{};
+                    point.x = tPos.x + ux * engage - uy * lateral;
+                    point.y = tPos.y + uy * engage + ux * lateral;
+                    point.z = tPos.z;
+                    g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
+                    ++orders;
+                    ++g_pursuitOrders;
+                }
+            }
+        }
+    }
+
+    // Episode progress: a chase that closes under 3 m in 6 s counts one failure and cools the target.
+    for (int i = 0; i < pairCount; ++i) {
+        const int faction = pairs[i].faction;
+        const int target = pairs[i].target;
+        if (pursueCooling(faction, target, now)) continue;
+        PursuitEpisode* e = beginEpisode(faction, target, now, pairs[i].dist);
+        if (now - e->lastCheck >= kPursuitStall) {
+            if (e->checkDist - pairs[i].dist < kPursuitProgress) {
+                rememberPursuit(faction, target, now);
+                e->active = false;
+                e->seen = false;
+                continue;
+            }
+            e->checkDist = pairs[i].dist;
+            e->lastCheck = now;
+        }
+    }
+    for (PursuitEpisode& e : g_pursueEpisode)
+        if (e.active && !e.seen) e.active = false;
 }
 
 void updateWaves(double dt) {
@@ -2274,14 +2613,27 @@ void tickWar(double dt) {
         const int wanted = g_api->wanted_get(g_api->context);
         logf(KEROSENE_LOG_INFO,
              "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-             "wanted %d",
+             "wanted %d, pursuing %d, engaged %d",
              g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-             g_carsSent, wanted);
+             g_carsSent, wanted, g_pursuingCount, g_engagedCount);
     }
 
     updateWaves(dt);
     updateCarWaves(dt);
     updateCars(dt);
+
+    // Auto-pursuit runs at 1 Hz after the poll, so its flags are fresh for the stalemate push below.
+    if (g_pursue) {
+        g_pursueTimer += dt;
+        if (g_pursueTimer >= 1.0) {
+            g_pursueTimer = 0.0;
+            pursuitPass(dt);
+        }
+    } else {
+        for (Fighter& f : g_fighters) f.pursuing = false;
+        g_pursuingCount = 0;
+        g_engagedCount = 0;
+    }
 
     // Stalemate: no deaths for 15 s and less than a 5% drop in total HP over that window, at most one push every 12 s.
     if (g_stalemateTimer >= 1.0) {
@@ -2411,6 +2763,9 @@ void KEROSENE_CALL onCarsPerWave(void*, int32_t value) { g_carsPerWave = clampIn
 void KEROSENE_CALL onCrewPerCar(void*, int32_t value) { g_crewPerCar = clampInt(value, 2, 4); }
 void KEROSENE_CALL onMaxCarsAlive(void*, int32_t value) { g_maxCarsAlive = clampInt(value, 1, 6); }
 void KEROSENE_CALL onPoliceCars(void*, int32_t value) { g_policeCars = value ? 1 : 0; }
+void KEROSENE_CALL onPursue(void*, int32_t value) { g_pursue = value ? 1 : 0; }
+void KEROSENE_CALL onEngageRange(void*, int32_t value) { g_engageRange = clampInt(value, 20, 80); }
+void KEROSENE_CALL onPursuitMode(void*, int32_t value) { g_pursuitMode = clampInt(value, 0, 1); }
 void KEROSENE_CALL onRole(void*, int32_t value) {
     g_role = clampInt(value, 0, 2);
     if (g_warActive) applyPlayerRelations();
@@ -2438,6 +2793,7 @@ const char* const kEndOptions[] = {"Timer", "Last standing", "Endless"};
 const char* const kFormationOptions[] = {"Gangs", "Gangs vs Police", "Random"};
 const char* const kCombatOptions[] = {"Assault", "Stand", "Cover"};
 const char* const kRoleOptions[] = {"Watching", "Join faction A", "Target"};
+const char* const kPursuitOptions[] = {"Squad", "Individual"};
 
 void buildMenus() {
     void* ctx = g_api->context;
@@ -2458,9 +2814,11 @@ void buildMenus() {
     g_reinfMenu = g_api->menu_create(ctx, "Ped War: Reinforcements");
     g_youMenu = g_api->menu_create(ctx, "Ped War: You");
     g_safetyMenu = g_api->menu_create(ctx, "Ped War: Safety");
+    g_combatMenu = g_api->menu_create(ctx, "Ped War: Combat");
 
     g_api->add_link(ctx, g_root, "War Zone", "Zone shape, end condition and timer.", g_zoneMenu);
     g_api->add_link(ctx, g_root, "Factions", "Who fights, how many, and how they fight.", g_factionsMenu);
+    g_api->add_link(ctx, g_root, "Combat", "Auto-pursuit: close the distance when fighters go idle.", g_combatMenu);
     g_api->add_link(ctx, g_root, "Reinforcements", "Reinforcement waves on foot and by car.", g_reinfMenu);
     g_api->add_link(ctx, g_root, "You", "Your role in the war.", g_youMenu);
     g_api->add_link(ctx, g_root, "Safety", "Clean up and total ped limits.", g_safetyMenu);
@@ -2493,6 +2851,18 @@ void buildMenus() {
         else
             g_api->add_info(ctx, g_factionsMenu, "Spawn near cover",
                             "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
+    }
+
+    if (g_combatMenu) {
+        saveItem(g_api->add_toggle(ctx, g_combatMenu, "Pursue enemies",
+                                   "Move out-of-range or idle fighters toward the enemy so distant factions engage.",
+                                   g_pursue, onPursue, nullptr));
+        saveItem(g_api->add_int(ctx, g_combatMenu, "Engage range",
+                                "Pursuit stops and the fighter fights at this distance (20-80 m).", g_engageRange, 20,
+                                80, 5, "%d m", onEngageRange, nullptr));
+        saveItem(g_api->add_list(ctx, g_combatMenu, "Pursuit",
+                                 "Squad: the faction picks a target. Individual: each fighter chases its own.",
+                                 kPursuitOptions, 2, g_pursuitMode, onPursuitMode, nullptr));
     }
 
     if (g_reinfMenu) {
@@ -2572,6 +2942,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         return KEROSENE_UNSUPPORTED_ABI;
 
     g_radius = clampInt(g_radius, 50, 300);
+    g_engageRange = clampInt(g_engageRange, 20, 80);
     g_maxTotal = clampInt(g_maxTotal, 8, 48);
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
@@ -2653,7 +3024,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.2.2");
+    std::snprintf(out->version, sizeof out->version, "0.2.3");
     return KEROSENE_OK;
 }
 

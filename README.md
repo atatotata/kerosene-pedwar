@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.2.2**.
+Current version: **0.2.3**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -57,6 +57,10 @@ Addons > Ped War
     Spawn near cover                   prefer spots shielded from the nearest enemy;
                                        may be slightly slower (default off; needs a
                                        newer Kerosene, else an info row says so)
+  Combat >
+    Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
+    Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
+    Pursuit                            Squad | Individual (default Squad)
   Reinforcements >
     Foot waves                         on/off (default off)
     Wave interval                      20-120 s
@@ -113,7 +117,21 @@ Addons > Ped War
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
 - Stalemate push: if 15 s pass without a death and total HP drops less than 5% over that window, half of each
   faction is sent 60% of the way toward the nearest enemy faction's centroid and then told to fight; pushes are
-  at least 12 s apart.
+  at least 12 s apart. When pursuit is on, peds that are currently pursuing are skipped by the push.
+- **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
+  each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
+  living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
+  In **Squad** mode the faction targets the nearest non-cooling enemy faction's nearest ped and sends its idle
+  members with `ped_go_to` to a standoff point engaged-range short of that ped, spread ±6 m laterally so they
+  do not walk single-file; orders are re-issued every 3 s while still far, and inside the range they get
+  `ped_fight` plus the selected combat preset (Cover keeps using cover once close). With Cover style about a
+  quarter of the faction (at least one) stays behind as anchors to hold a cover line. In **Individual** mode each
+  idle fighter chases its own nearest enemy ped the same way. The player is never pursued (fighters only chase
+  war factions), allies are excluded by the existing same-camp check, and animals participate. A chase that makes
+  under 3 m in 6 s counts one failure, once per 15 s burst, with a 20/45/90 s cooldown that decays after 60 s;
+  while a target is cooling the next-nearest enemy is tried. Lookups are nearest-ped only — the World API has no
+  ped current-target getter. Orders are capped at about 12 `ped_go_to`/`ped_fight` calls per tick per war and the
+  starting faction rotates, so the tick never waits and one crowded faction does not starve the others.
 - Dead fighters keep their body for 8 s, then a batched worker job despawns the corpse so its world-ped slot is
   free again (the game counts dead owned peds against the cap).
 - End conditions stop the war and despawn every owned ped and car; so do Stop War, Clean up now, Effects Off
@@ -172,24 +190,26 @@ logged, and it is not retried.
 Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook.log` can be filtered:
 
 - War start: settings (intensity, factions, formation, style, role, radius, mode, end condition, duration,
-  waves, max alive, max total, cap, spawn near cover on/off), the gang/model names chosen for each faction, each
-  faction's sector angle plus anchor distance, and, with cover on, the enemy faction anchor each faction faces
-  (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
+  waves, max alive, max total, cap, spawn near cover on/off, `pursue on/off (squad|individual, engage N m)`), the
+  gang/model names chosen for each faction, each faction's sector angle plus anchor distance, and, with cover on,
+  the enemy faction anchor each faction faces (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
 - Spawn batches: `pedwar: faction f spawned k at anchor d m (spread s m), cover on|off`, where spread is the
   widest distance between that batch's real `ped_info` positions. Any attempt landing within 1.5 m of an earlier
   ped this war adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
-- Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent and the player's wanted
-  level.
+- Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent, the player's wanted
+  level, and `pursuing P, engaged E`.
 - Once per war: why the first wave had no room (`pedwar: wave skipped: alive a/max m, owned o/cap c`). Each
   stalemate push logs `pedwar: stalemate push #n after s s without deaths`.
 - Cars: `car wave N: k car(s) for faction f`, one line per spawn (`car N (<model>, faction f, crew c) spawned
   on road node d m from zone`), state transitions, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
 - War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
-  `cars sent/arrived/gave up/unloaded`, `near cover: on|off`, plus `ped_accuracy` ok/failed, `blip_colour`
-  ok/failed and the number of `wanted_clear` calls.
+  `cars sent/arrived/gave up/unloaded`, `near cover: on|off`, `pursuit orders N, fights started M`, plus
+  `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
+- Pursuit (0.2.3): `pedwar: pursuit: faction f -> faction g (d m)` once per target change and
+  `pedwar: pursuit cooldown faction f target g Ns (n failures)` once per cooldown.
 - Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with
   peds, cars, blips and sides reset.
 
