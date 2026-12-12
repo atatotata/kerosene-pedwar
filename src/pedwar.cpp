@@ -17,7 +17,8 @@ namespace {
 
 constexpr int kMaxFactions = 4;
 constexpr int kAnimalFaction = 4;
-constexpr int kSideCount = 5;
+constexpr int kPoliceFaction = 5;  // own side for police cars when no law faction is in the war
+constexpr int kSideCount = 6;
 constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
 constexpr float kPi = 3.14159265358979f;
 
@@ -40,6 +41,14 @@ int g_maxTotal = 40;       // safety cap for all owned peds, cap 48
 int g_role = 0;            // 0 watching, 1 join faction A, 2 target
 int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at start
 int g_blips = 0;           // faction blips on/off
+
+// Vehicle reinforcement settings (0.2, off by default).
+int g_carWaves = 0;        // vehicle waves on/off
+int g_carInterval = 60;    // seconds, 30..180
+int g_carsPerWave = 1;     // 1..3
+int g_crewPerCar = 2;      // 2..4
+int g_maxCarsAlive = 3;    // 1..6
+int g_policeCars = 0;      // one law car per wave
 
 // ---- model sets ---------------------------------------------------------------------------------
 // Model keys are the low 64 bits of MurmurHash3_x64_128 of the lower-case model name, the same key the
@@ -85,6 +94,12 @@ const char* const kLocalModels[] = {"a_m_m_myways_00", "a_m_o_aa_genpopcuban_mix
                                     "a_m_m_aa_touristhigh_mixed_mixed_high_00"};
 const char* const kAnimalModels[] = {"crm_coyote_m_00", "crm_bobcat_florida_m_00",
                                      "crm_boar_wild_m_00", "crm_bear_blackamerican_m_00"};
+
+// Vehicle wave models by faction type. Names are from Kerosene's vehicles.txt catalogue and are hashed with the
+// same 64-bit model key as the ped models (law lowline = 0xE72C86983FEF4C16).
+const char* const kLawCars[] = {"lowline", "stanierg2", "buffalo6", "granger"};
+const char* const kGangCars[] = {"buccaneer", "chino", "emperor", "primo", "tulip", "stanier"};
+const char* const kLocalCars[] = {"burrito", "rumpo", "baller2", "granger", "minivan"};
 
 enum FactionType { FT_GANG = 0, FT_LAW = 1, FT_LOCAL = 2, FT_ANIMAL = 3 };
 
@@ -167,6 +182,83 @@ int g_playerRelationCode[kSideCount] = {KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, K
 std::atomic<bool> g_spawnLimitHit{false};
 int g_effectiveCap = 0;       // min(Max total, Kerosene world-ped limit) chosen at war start
 int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
+
+// ---- vehicle wave state (0.2) -------------------------------------------------------------------
+// A car wave is a small state machine per car. Worker jobs only find road nodes and spawn; the tick settles,
+// drives, watches and (on arrival) turns the crew into ordinary fighters. Everything is epoch-tagged.
+constexpr int kCarCrewCap = 4;
+constexpr int kCarHardLimit = 12;  // KEROSENE_MAX_WORLD_VEHICLES
+constexpr float kCarSpeed = 18.f;
+constexpr float kCarStopRange = 6.f;
+constexpr float kCarArriveFactor = 0.6f;
+constexpr double kCarSettleSeconds = 1.5;
+constexpr double kCarWatchSeconds = 1.0;
+constexpr double kCarStallSeconds = 3.0;
+constexpr double kCarWanderSeconds = 5.0;
+constexpr double kCarGiveUpSeconds = 35.0;
+constexpr double kCarUnloadSeconds = 2.0;
+
+enum CarState { CAR_SETTLE = 0, CAR_DRIVE, CAR_UNLOAD, CAR_EMPTY };
+
+struct CarRun {
+    int index = 0;
+    int faction = 0;
+    KeroHandle veh{};
+    KeroHandle crew[kCarCrewCap]{};
+    int crewCount = 0;
+    bool crewConverted = false;
+    int state = CAR_SETTLE;
+    double stateTimer = 0.0, watchTimer = 0.0, stallTimer = 0.0, wanderTimer = 0.0, driveTime = 0.0;
+    double stageTimer = 0.0;  // throttles staging-point requests
+    int reissues = 0;
+    int style = 0;  // 0 normal, 1 rush, 2 avoid
+    float bestDist = 1e9f;
+    bool wandering = false;
+    bool planning = false;
+    KeroVec3 target{};
+    KeroVec3 pos{};
+    float speed = 0.f;
+    bool exists = true;
+    bool driverOk = true;
+    int blip = 0;
+    int emptySeq = 0;
+    float spawnDist = 0.f;
+    char model[32] = {};
+};
+
+struct CarSpawnResult {
+    unsigned epoch = 0;
+    KeroHandle veh{};
+    KeroHandle crew[kCarCrewCap]{};
+    int crewCount = 0;
+    int reserved = 0;
+    int faction = 0;
+    float spawnDist = 0.f;
+    KeroVec3 pos{};
+    KeroVec3 stage{};
+    KeroVec3 final{};
+    bool useFinal = false;
+    char model[32] = {};
+};
+
+struct CarStageResult {
+    unsigned epoch = 0;
+    KeroHandle veh{};
+    KeroVec3 target{};
+};
+
+std::vector<CarRun> g_cars;
+std::vector<CarSpawnResult> g_carQueue;
+std::vector<CarStageResult> g_stageQueue;
+std::mutex g_carMutex;
+std::atomic<int> g_carJobs{0};     // spawn jobs in flight
+std::atomic<int> g_carReserve{0};  // crew of those jobs, budgeted before they exist
+std::atomic<bool> g_carLimitHit{false};
+int g_carSerial = 0, g_carEmptySeq = 0;
+int g_carsSent = 0, g_carsArrived = 0, g_carsGaveUp = 0, g_carsUnloaded = 0;
+int g_carWavesSent = 0;
+int g_carStyle[kSideCount] = {};
+double g_carTimer = 0.0;
 
 void refreshStartLabel();
 void stopWar(const char* reason);
@@ -306,6 +398,14 @@ bool hasBlips(const KeroseneApiV1* api) {
 bool hasPlayerRelation() { return g_api && KEROSENE_API_HAS(g_api, player_side_relation); }
 bool hasPedAccuracy() { return g_api && KEROSENE_API_HAS(g_api, ped_accuracy); }
 bool hasBlipColour() { return g_api && KEROSENE_API_HAS(g_api, blip_colour); }
+// Every field the car waves use, so an older Kerosene hides the whole feature instead of half-running it.
+bool hasCars() {
+    return g_api && KEROSENE_API_HAS(g_api, spawn_vehicle_crew) && KEROSENE_API_HAS(g_api, find_road_spawn) &&
+           KEROSENE_API_HAS(g_api, road_node_toward) && KEROSENE_API_HAS(g_api, vehicle_prepare) &&
+           KEROSENE_API_HAS(g_api, vehicle_drive_to_ex) && KEROSENE_API_HAS(g_api, vehicle_wander) &&
+           KEROSENE_API_HAS(g_api, vehicle_info) && KEROSENE_API_HAS(g_api, vehicle_unload) &&
+           KEROSENE_API_HAS(g_api, despawn);
+}
 void saveItem(KeroItem item) {
     if (item && g_api && KEROSENE_API_HAS(g_api, item_set_saved))
         g_api->item_set_saved(g_api->context, item, 1);
@@ -453,7 +553,9 @@ void applyRelations() {
         for (int j = i + 1; j < kSideCount; ++j) {
             if (!g_sides[j]) continue;
             int level = KEROSENE_REL_HATE;
-            if (i != kAnimalFaction && j != kAnimalFaction && g_formation == 1) {
+            if (i == kPoliceFaction || j == kPoliceFaction) {
+                level = KEROSENE_REL_HATE;  // police cars (no law faction in the war) fight everyone
+            } else if (i != kAnimalFaction && j != kAnimalFaction && g_formation == 1) {
                 const int ci = (i < g_planCount) ? g_plans[i].camp : 0;
                 const int cj = (j < g_planCount) ? g_plans[j].camp : 0;
                 if (ci == cj) level = KEROSENE_REL_NEUTRAL;
@@ -754,10 +856,602 @@ void drainPending() {
     }
 }
 
+// ---- vehicle waves ------------------------------------------------------------------------------
+uint32_t crewCategory(int type) {
+    if (type == FT_LAW) return KEROSENE_CATEGORY_LAW;
+    if (type == FT_LOCAL) return KEROSENE_CATEGORY_AMBIENT;
+    return KEROSENE_CATEGORY_GANG;
+}
+const char* const* carTable(int type, int* count) {
+    if (type == FT_LAW) {
+        *count = int(sizeof kLawCars / sizeof kLawCars[0]);
+        return kLawCars;
+    }
+    if (type == FT_LOCAL) {
+        *count = int(sizeof kLocalCars / sizeof kLocalCars[0]);
+        return kLocalCars;
+    }
+    *count = int(sizeof kGangCars / sizeof kGangCars[0]);
+    return kGangCars;
+}
+// Police variants share their display name with the civilian car, so the catalogue key is spelled out here.
+uint64_t carModelKey(int type, const char* name) {
+    if (type == FT_LAW) {
+        if (!std::strcmp(name, "lowline")) return 0xE72C86983FEF4C16ULL;
+        if (!std::strcmp(name, "stanierg2")) return 0xBF0A70C52349C98FULL;
+        if (!std::strcmp(name, "buffalo6")) return 0x006FB8715D528CAEULL;
+        if (!std::strcmp(name, "granger")) return 0x1226EFAFEE3CCE80ULL;
+    }
+    return modelKey(name);
+}
+// Police cars reinforce the law faction when the war has one; otherwise they get their own hostile side.
+int policeFaction() {
+    for (int i = 0; i < g_planCount; ++i)
+        if (g_plans[i].type == FT_LAW) return i;
+    return kPoliceFaction;
+}
+
+void attachCarBlip(CarRun& c) {
+    if (!g_blips || !hasBlips(g_api) || c.blip > 0 || !handleValid(c.veh)) return;
+    const int32_t b = g_api->blip_attach(g_api->context, c.veh, blipSprite(c.faction), blipColour(c.faction));
+    if (b > 0) {
+        c.blip = b;
+        if (hasBlipColour()) g_api->blip_colour(g_api->context, b, blipColourId(c.faction));
+    }
+}
+void removeCarBlip(CarRun& c) {
+    if (c.blip > 0 && g_api && hasBlips(g_api)) g_api->blip_remove(g_api->context, c.blip);
+    c.blip = 0;
+}
+
+// A road node on the ring around the zone, biased toward the reinforced faction's anchor when one is available.
+bool findCarNode(const KeroVec3& centre, const KeroVec3& anchor, float radius, KeroVec3* pos, float* heading) {
+    auto query = [&](const KeroVec3& at, float minr, float maxr) {
+        KeroSpawnQuery q{};
+        q.size = sizeof q;
+        q.mode = KEROSENE_SPAWN_ROAD;
+        q.flags = KEROSENE_SPAWN_OUT_OF_SIGHT | KEROSENE_SPAWN_USE_PLACEMENT;
+        q.centre = at;
+        q.min_radius = minr;
+        q.max_radius = maxr;
+        q.enemy = KEROSENE_HANDLE_NONE;
+        return g_api->find_road_spawn(g_api->context, &q, pos, heading) == KEROSENE_OK;
+    };
+    KeroVec3 biased = centre;
+    biased.x += (anchor.x - centre.x) * 0.35f;
+    biased.y += (anchor.y - centre.y) * 0.35f;
+    if (query(biased, radius, radius * 1.4f)) {
+        const float d = dist3(*pos, centre);
+        if (d >= radius * 0.9f && d <= radius * 1.6f) return true;
+    }
+    return query(centre, radius, radius * 1.5f);
+}
+
+struct CarSpawnCtx {
+    unsigned epoch = 0;
+    int faction = 0;     // side index the crew join
+    int type = FT_GANG;  // car theme and crew category
+    int crew = 2;
+    uint64_t model = 0;
+    char modelName[32] = {};
+    KeroVec3 centre{};
+    KeroVec3 anchor{};
+    float radius = 120.f;
+};
+
+void carSpawnJob(void* user) {
+    CarSpawnCtx* ctx = static_cast<CarSpawnCtx*>(user);
+    if (!ctx) return;
+    const unsigned epoch = ctx->epoch;
+    const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
+    const auto abandon = [ctx] {
+        g_carJobs.fetch_sub(1);
+        g_carReserve.fetch_sub(ctx->crew);
+        delete ctx;
+    };
+    if (stale()) {
+        abandon();
+        return;
+    }
+    KeroVec3 pos{};
+    float heading = 0.f;
+    if (!findCarNode(ctx->centre, ctx->anchor, ctx->radius, &pos, &heading)) {
+        logf(KEROSENE_LOG_WARNING, "car: no road node %.0f-%.0f m from the zone", ctx->radius,
+             ctx->radius * 1.5f);
+        abandon();
+        return;
+    }
+    if (stale()) {
+        abandon();
+        return;
+    }
+    KeroHandle veh{};
+    KeroHandle peds[kCarCrewCap]{};
+    const int32_t made = g_api->spawn_vehicle_crew(g_api->context, ctx->model, pos, heading, ctx->crew,
+                                                   crewCategory(ctx->type), &veh, peds, kCarCrewCap);
+    if (made < 0 || !handleValid(veh)) {
+        if (made == KEROSENE_LIMIT) {
+            if (!g_carLimitHit.exchange(true))
+                logLine(KEROSENE_LOG_WARNING, "car: Kerosene's vehicle or ped limit reached; skipping the wave");
+        } else {
+            logf(KEROSENE_LOG_WARNING, "car spawn failed (%d)", int(made));
+        }
+        if (handleValid(veh)) g_api->despawn(g_api->context, veh);
+        abandon();
+        return;
+    }
+    // Staging point 40-80 m toward the zone, and the road node nearest the zone centre as the final target.
+    KeroVec3 stage = ctx->centre;
+    float nodeHeading = heading;
+    if (g_api->road_node_toward(g_api->context, pos, ctx->centre, 40.f, 80.f, &stage, &nodeHeading) != KEROSENE_OK)
+        stage = ctx->centre;
+    KeroVec3 finalTarget = ctx->centre;
+    KeroSpawnQuery zq{};
+    zq.size = sizeof zq;
+    zq.mode = KEROSENE_SPAWN_ROAD;
+    zq.flags = 0;
+    zq.centre = ctx->centre;
+    zq.min_radius = 0.f;
+    zq.max_radius = 25.f;
+    zq.enemy = KEROSENE_HANDLE_NONE;
+    KeroVec3 node{};
+    float finalHeading = 0.f;
+    if (g_api->find_road_spawn(g_api->context, &zq, &node, &finalHeading) == KEROSENE_OK) finalTarget = node;
+
+    if (stale()) {
+        g_api->despawn(g_api->context, veh);  // evicts the crew with it
+        abandon();
+        return;
+    }
+    CarSpawnResult r;
+    r.epoch = epoch;
+    r.veh = veh;
+    for (int i = 0; i < kCarCrewCap; ++i) r.crew[i] = peds[i];
+    r.crewCount = made > kCarCrewCap ? kCarCrewCap : int(made);
+    r.reserved = ctx->crew;
+    r.faction = ctx->faction;
+    r.spawnDist = dist3(pos, ctx->centre);
+    r.pos = pos;
+    r.stage = stage;
+    r.final = finalTarget;
+    r.useFinal = r.spawnDist <= kCarArriveFactor * ctx->radius;
+    std::snprintf(r.model, sizeof r.model, "%s", ctx->modelName);
+    {
+        std::lock_guard<std::mutex> lock(g_carMutex);
+        g_carQueue.push_back(r);
+    }
+    delete ctx;  // the tick owns the car now; the job counter is released when it is drained
+}
+
+struct CarStageCtx {
+    unsigned epoch = 0;
+    KeroHandle veh{};
+    KeroVec3 from{};
+    KeroVec3 centre{};
+    float radius = 120.f;
+};
+
+void carStageJob(void* user) {
+    CarStageCtx* ctx = static_cast<CarStageCtx*>(user);
+    if (!ctx) return;
+    if (g_cancelSpawn || ctx->epoch != g_warEpoch.load()) {
+        delete ctx;
+        return;
+    }
+    CarStageResult r;
+    r.epoch = ctx->epoch;
+    r.veh = ctx->veh;
+    r.target = ctx->centre;
+    float heading = 0.f;
+    if (dist3(ctx->from, ctx->centre) > ctx->radius * kCarArriveFactor &&
+        g_api->road_node_toward(g_api->context, ctx->from, ctx->centre, 40.f, 80.f, &r.target, &heading) ==
+            KEROSENE_OK) {
+        if (dist3(r.target, ctx->centre) < ctx->radius * kCarArriveFactor) r.target = ctx->centre;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_carMutex);
+        g_stageQueue.push_back(r);
+    }
+    delete ctx;
+}
+
+void issueCarDrive(CarRun& c, const KeroVec3& at) {
+    static const int32_t kStyles[3] = {KEROSENE_DRIVE_NORMAL, KEROSENE_DRIVE_RUSH, KEROSENE_DRIVE_AVOID};
+    g_api->vehicle_drive_to_ex(g_api->context, c.veh, at, kCarSpeed, kStyles[c.style % 3], kCarStopRange);
+}
+
+void requestCarStage(CarRun& c) {
+    if (!g_api || c.planning || !handleValid(c.veh)) return;
+    CarStageCtx* ctx = new CarStageCtx;
+    ctx->epoch = g_warEpoch.load();
+    ctx->veh = c.veh;
+    ctx->from = c.pos;
+    ctx->centre = g_zoneCentre;
+    ctx->radius = float(g_radius);
+    c.planning = true;
+    if (g_api->post_job(g_api->context, "Ped War: car stage", carStageJob, ctx) != KEROSENE_OK) {
+        delete ctx;
+        c.planning = false;
+    }
+}
+
+// The crew stop being car crew and become ordinary fighters: same list, telemetry, retarget and cap as the rest.
+void convertCarCrew(CarRun& c) {
+    if (c.crewConverted) return;
+    int added = 0;
+    for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i) {
+        if (!handleValid(c.crew[i])) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, c.crew[i], &info) != KEROSENE_OK || !info.alive) continue;
+        Fighter f{};
+        f.h = c.crew[i];
+        f.faction = c.faction;
+        f.alive = true;
+        f.configured = false;
+        f.accuracy = randomAccuracy();
+        f.hp = float(info.health);
+        f.pos = info.pos;
+        configureFighter(f);
+        g_api->ped_arm_set(g_api->context, f.h, 2);  // Heavy loadout, like every other fighter
+        g_fighters.push_back(f);
+        ++added;
+        ++g_spawnedTotal;
+    }
+    c.crewConverted = true;
+    if (added > 0) ++g_carsUnloaded;
+    logf(KEROSENE_LOG_INFO, "car %d: unloaded %d/%d", c.index, added, c.crewCount);
+}
+
+void despawnCar(CarRun& c, int* blipsOut) {
+    if (!g_api) return;
+    if (c.blip > 0) {
+        if (hasBlips(g_api)) g_api->blip_remove(g_api->context, c.blip);
+        c.blip = 0;
+        if (blipsOut) ++*blipsOut;
+    }
+    if (!c.crewConverted)
+        for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i)
+            if (handleValid(c.crew[i])) g_api->despawn(g_api->context, c.crew[i]);
+    if (handleValid(c.veh)) g_api->despawn(g_api->context, c.veh);  // evicts anyone left inside
+}
+
+// Every stop path calls this: cars, their unconverted crew and blips, plus any spawn still queued.
+int cleanupCars(int* blipsOut) {
+    if (!g_api) {
+        g_cars.clear();
+        return 0;
+    }
+    int cars = 0;
+    for (CarRun& c : g_cars) {
+        if (handleValid(c.veh)) ++cars;
+        despawnCar(c, blipsOut);
+    }
+    g_cars.clear();
+    std::vector<CarSpawnResult> queued;
+    {
+        std::lock_guard<std::mutex> lock(g_carMutex);
+        queued.swap(g_carQueue);
+        g_stageQueue.clear();
+    }
+    for (CarSpawnResult& r : queued) {
+        g_carJobs.fetch_sub(1);
+        g_carReserve.fetch_sub(r.reserved);
+        if (handleValid(r.veh)) {
+            g_api->despawn(g_api->context, r.veh);
+            ++cars;
+        }
+        for (int i = 0; i < kCarCrewCap; ++i)
+            if (handleValid(r.crew[i])) g_api->despawn(g_api->context, r.crew[i]);
+    }
+    return cars;
+}
+
+void drainCars() {
+    std::vector<CarSpawnResult> spawned;
+    std::vector<CarStageResult> stages;
+    {
+        std::lock_guard<std::mutex> lock(g_carMutex);
+        if (!g_carQueue.empty()) spawned.swap(g_carQueue);
+        if (!g_stageQueue.empty()) stages.swap(g_stageQueue);
+    }
+    const unsigned epoch = g_warEpoch.load();
+    for (CarSpawnResult& r : spawned) {
+        g_carJobs.fetch_sub(1);
+        g_carReserve.fetch_sub(r.reserved);
+        if (!g_warActive || g_cancelSpawn || r.epoch != epoch) {
+            if (handleValid(r.veh)) g_api->despawn(g_api->context, r.veh);
+            for (int i = 0; i < kCarCrewCap; ++i)
+                if (handleValid(r.crew[i])) g_api->despawn(g_api->context, r.crew[i]);
+            continue;
+        }
+        CarRun c;
+        c.index = ++g_carSerial;
+        c.faction = r.faction;
+        c.veh = r.veh;
+        for (int i = 0; i < kCarCrewCap; ++i) c.crew[i] = r.crew[i];
+        c.crewCount = r.crewCount;
+        c.state = CAR_SETTLE;
+        c.stateTimer = 0.0;
+        c.spawnDist = r.spawnDist;
+        c.pos = r.pos;
+        c.bestDist = r.spawnDist;
+        c.target = r.useFinal ? r.final : r.stage;
+        std::snprintf(c.model, sizeof c.model, "%s", r.model);
+        g_api->vehicle_prepare(g_api->context, c.veh);
+        // Crew get side, combat style, accuracy and the heavy loadout now; the fight order waits until they
+        // step out and become ordinary fighters.
+        for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i) {
+            if (!handleValid(c.crew[i])) continue;
+            if (g_sides[c.faction]) g_api->ped_set_side(g_api->context, c.crew[i], g_sides[c.faction]);
+            g_api->ped_combat_style(g_api->context, c.crew[i], combatPreset());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, c.crew[i], randomAccuracy());
+            g_api->ped_arm_set(g_api->context, c.crew[i], 2);
+        }
+        attachCarBlip(c);
+        logf(KEROSENE_LOG_INFO, "car %d (%s, faction %d, crew %d) spawned on road node %.0f m from zone",
+             c.index, c.model, c.faction, c.crewCount, double(c.spawnDist));
+        g_cars.push_back(c);
+    }
+    for (CarStageResult& s : stages) {
+        if (s.epoch != epoch) continue;
+        for (CarRun& c : g_cars) {
+            if (c.state == CAR_DRIVE && c.planning && c.veh.a == s.veh.a && c.veh.b == s.veh.b) {
+                c.planning = false;
+                c.stageTimer = 0.0;
+                c.target = s.target;
+                issueCarDrive(c, c.target);
+                break;
+            }
+        }
+    }
+}
+
+void carWatch(CarRun& c) {
+    KeroVehicleInfoV1 info{};
+    info.size = sizeof info;
+    if (g_api->vehicle_info(g_api->context, c.veh, &info) != KEROSENE_OK || !info.exists) {
+        c.exists = false;
+        return;
+    }
+    c.exists = true;
+    c.pos = info.pos;
+    c.speed = info.speed;
+    c.driverOk = false;
+    if (handleValid(info.driver)) {
+        KeroPedInfoV1 ped{};
+        ped.size = sizeof ped;
+        c.driverOk = g_api->ped_info(g_api->context, info.driver, &ped) == KEROSENE_OK && ped.alive;
+    }
+    const float dz = dist3(c.pos, g_zoneCentre);
+    if (dz < c.bestDist) c.bestDist = dz;
+}
+
+void endCarDrive(CarRun& c, bool arrived) {
+    if (c.state != CAR_DRIVE) return;
+    c.state = CAR_UNLOAD;
+    c.stateTimer = 0.0;
+    if (arrived) ++g_carsArrived;
+    else ++g_carsGaveUp;
+    logf(KEROSENE_LOG_INFO, "car %d: %s after %.0f s (re-issues %d, best %.0f m)", c.index,
+         arrived ? "arrived" : "gave up", c.driveTime, c.reissues,
+         c.bestDist < 1e8f ? double(c.bestDist) : 0.0);
+    const int32_t n = g_api->vehicle_unload(g_api->context, c.veh, 0);
+    if (n < 0) logf(KEROSENE_LOG_WARNING, "car %d: unload refused (%d)", c.index, int(n));
+}
+
+void abandonCar(CarRun& c, const char* why) {
+    if (c.state == CAR_EMPTY) return;
+    logf(KEROSENE_LOG_WARNING, "car %d: %s; the crew leaves the vehicle", c.index, why);
+    if (c.exists && handleValid(c.veh)) g_api->vehicle_unload(g_api->context, c.veh, 0);
+    convertCarCrew(c);
+    c.state = CAR_EMPTY;
+    c.emptySeq = ++g_carEmptySeq;
+    c.watchTimer = 0.0;
+    removeCarBlip(c);
+}
+
+void updateCars(double dt) {
+    if (g_cars.empty()) return;
+    for (size_t i = 0; i < g_cars.size();) {
+        CarRun& c = g_cars[i];
+        c.stateTimer += dt;
+        if (c.state == CAR_SETTLE) {
+            if (c.stateTimer >= kCarSettleSeconds) {
+                c.state = CAR_DRIVE;
+                c.stateTimer = 0.0;
+                c.watchTimer = kCarWatchSeconds;  // take a reading on the first drive tick
+                logf(KEROSENE_LOG_INFO, "car %d: drive (stage %.0f m from zone)", c.index,
+                     double(dist3(c.target, g_zoneCentre)));
+                issueCarDrive(c, c.target);
+            }
+            ++i;
+            continue;
+        }
+        if (c.state == CAR_DRIVE) {
+            c.driveTime += dt;
+            c.watchTimer += dt;
+            c.stageTimer += dt;
+            if (c.watchTimer >= kCarWatchSeconds) {
+                c.watchTimer = 0.0;
+                carWatch(c);
+                if (!c.exists) {
+                    abandonCar(c, "vehicle gone");
+                    ++i;
+                    continue;
+                }
+                if (!c.driverOk) {
+                    abandonCar(c, "driver down");
+                    ++i;
+                    continue;
+                }
+                const float dz = dist3(c.pos, g_zoneCentre);
+                if (dz <= kCarArriveFactor * float(g_radius) || (c.speed < 1.f && dz <= float(g_radius))) {
+                    endCarDrive(c, true);
+                    ++i;
+                    continue;
+                }
+                if (!c.wandering && c.speed < 1.f) {
+                    c.stallTimer += kCarWatchSeconds;
+                } else if (!c.wandering) {
+                    c.stallTimer = 0.0;
+                }
+                if (!c.wandering && c.stallTimer >= kCarStallSeconds) {
+                    c.stallTimer = 0.0;
+                    if (c.reissues < 2) {
+                        c.style = c.reissues + 1;
+                        ++c.reissues;
+                        logf(KEROSENE_LOG_INFO, "car %d: stalled, re-issue %s", c.index,
+                             c.style == 1 ? "rush" : "avoid");
+                        issueCarDrive(c, c.target);
+                    } else {
+                        c.wandering = true;
+                        c.wanderTimer = 0.0;
+                        g_api->vehicle_wander(g_api->context, c.veh, kCarSpeed, KEROSENE_DRIVE_NORMAL);
+                        logf(KEROSENE_LOG_INFO, "car %d: stalled again, wandering %.0f s", c.index,
+                             kCarWanderSeconds);
+                    }
+                }
+                if (c.driveTime >= kCarGiveUpSeconds) {
+                    endCarDrive(c, false);
+                    ++i;
+                    continue;
+                }
+            }
+            if (c.state == CAR_DRIVE) {
+                if (c.wandering) {
+                    c.wanderTimer += dt;
+                    if (c.wanderTimer >= kCarWanderSeconds && !c.planning) {
+                        c.wandering = false;
+                        c.style = 0;
+                        c.stageTimer = 0.0;
+                        requestCarStage(c);
+                        issueCarDrive(c, c.target);  // keep rolling at the old stage until the next one arrives
+                    }
+                } else if (!c.planning && c.stageTimer >= 3.0 && dist3(c.pos, c.target) < 12.f) {
+                    c.stageTimer = 0.0;
+                    requestCarStage(c);
+                }
+            }
+            ++i;
+            continue;
+        }
+        if (c.state == CAR_UNLOAD) {
+            if (c.stateTimer >= kCarUnloadSeconds) {
+                convertCarCrew(c);
+                c.state = CAR_EMPTY;
+                c.emptySeq = ++g_carEmptySeq;
+                c.watchTimer = 0.0;
+                logf(KEROSENE_LOG_INFO, "car %d: empty (kept as cover)", c.index);
+            }
+            ++i;
+            continue;
+        }
+        // CAR_EMPTY: cover until the war ends, unless the game removed it or we hold too many empty cars.
+        c.watchTimer += dt;
+        if (c.watchTimer >= 5.0) {
+            c.watchTimer = 0.0;
+            carWatch(c);
+            if (!c.exists) {
+                despawnCar(c, nullptr);
+                g_cars.erase(g_cars.begin() + long(i));
+                continue;
+            }
+        }
+        bool dropped = false;
+        const int limit = std::min(g_maxCarsAlive, kCarHardLimit);
+        if (int(g_cars.size()) > limit) {
+            int oldest = -1;
+            int oldestSeq = 0;
+            for (size_t k = 0; k < g_cars.size(); ++k)
+                if (g_cars[k].state == CAR_EMPTY && (oldest < 0 || g_cars[k].emptySeq < oldestSeq)) {
+                    oldest = int(k);
+                    oldestSeq = g_cars[k].emptySeq;
+                }
+            if (oldest >= 0) {
+                logf(KEROSENE_LOG_INFO, "car %d: despawned (too many empty cars)", g_cars[size_t(oldest)].index);
+                despawnCar(g_cars[size_t(oldest)], nullptr);
+                g_cars.erase(g_cars.begin() + oldest);
+                dropped = true;
+            }
+        }
+        if (!dropped) ++i;
+    }
+}
+
+int carCrewPending() {
+    int n = std::max(0, g_carReserve.load());
+    for (const CarRun& c : g_cars)
+        if (!c.crewConverted) n += c.crewCount;
+    return n;
+}
+
+void updateCarWaves(double dt) {
+    if (!g_carWaves || !hasCars()) return;
+    if (g_carLimitHit.load()) return;
+    g_carTimer += dt;
+    if (g_carTimer < double(g_carInterval)) return;
+    g_carTimer = 0.0;
+
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    const int maxCars = std::min(g_maxCarsAlive, kCarHardLimit);
+    const int slots = maxCars - int(g_cars.size()) - std::max(0, g_carJobs.load());
+    const int room = cap - ownedPedCount() - carCrewPending();
+    int cars = std::min(g_carsPerWave, slots);
+    cars = std::min(cars, room / std::max(1, g_crewPerCar));
+    if (cars <= 0) {
+        if (slots <= 0) logLine(KEROSENE_LOG_INFO, "car wave skipped: the car limit is reached");
+        else logLine(KEROSENE_LOG_INFO, "car wave skipped: the ped cap leaves no room");
+        return;
+    }
+
+    int faction = 0;
+    int fewest = factionAlive(0);
+    for (int i = 1; i < g_planCount; ++i) {
+        const int n = factionAlive(i);
+        if (n < fewest) {
+            fewest = n;
+            faction = i;
+        }
+    }
+
+    ++g_carWavesSent;
+    logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s) for faction %d", g_carWavesSent, cars, faction);
+    for (int i = 0; i < cars; ++i) {
+        const bool police = g_policeCars && i == 0;
+        const int side = police ? policeFaction() : faction;
+        const int type = police ? FT_LAW : g_plans[faction].type;
+        int tableCount = 0;
+        const char* const* table = carTable(type, &tableCount);
+        const int pick = tableCount > 0 ? (g_carStyle[side]++ % tableCount) : 0;
+        const char* name = tableCount > 0 ? table[pick] : "lowline";
+        CarSpawnCtx* ctx = new CarSpawnCtx;
+        ctx->epoch = g_warEpoch.load();
+        ctx->faction = side;
+        ctx->type = type;
+        ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
+        ctx->model = carModelKey(type, name);
+        std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+        ctx->centre = g_zoneCentre;
+        ctx->anchor = faction < kMaxFactions ? g_anchor[faction] : g_zoneCentre;
+        ctx->radius = float(g_radius);
+        g_carJobs.fetch_add(1);
+        g_carReserve.fetch_add(ctx->crew);
+        ++g_carsSent;
+        if (g_api->post_job(g_api->context, "Ped War: car wave", carSpawnJob, ctx) != KEROSENE_OK) {
+            g_carJobs.fetch_sub(1);
+            g_carReserve.fetch_sub(ctx->crew);
+            --g_carsSent;
+            delete ctx;
+            logLine(KEROSENE_LOG_WARNING, "car job not queued.");
+        }
+    }
+}
+
 void startWar() {
     if (!g_world) return;
-    // A start while one runs is a restart: tear the old war (and its in-flight spawns) down first.
-    if (g_warActive || ownedPedCount() > 0) stopWar("War restarted.");
+    // A start while one runs is a restart: tear the old war (and its in-flight spawns and cars) down first.
+    if (g_warActive || ownedPedCount() > 0 || !g_cars.empty()) stopWar("War restarted.");
     if (!g_sidesMade) makeSides();
     bool sidesOk = true;
     for (int i = 0; i < kSideCount; ++i)
@@ -834,6 +1528,12 @@ void startWar() {
     g_accuracyOk = g_accuracyFailed = 0;
     g_blipColourOk = g_blipColourFailed = 0;
     g_spawnLimitHit = false;
+    g_carsSent = g_carsArrived = g_carsGaveUp = g_carsUnloaded = 0;
+    g_carWavesSent = 0;
+    g_carTimer = 0.0;
+    g_carLimitHit = false;
+    g_carJobs = 0;
+    g_carReserve = 0;
 
     const float step = 2.f * kPi / float(std::max(1, g_planCount));
     for (int i = 0; i < g_planCount; ++i) {
@@ -871,6 +1571,9 @@ void startWar() {
          intensityName(), g_planCount, formationName(), styleName(), roleName(), g_radius, modeName(), endName(),
          g_duration, g_waves ? "on" : "off", g_waveInterval, g_waveSize, g_effectiveMaxAlive, g_maxTotal,
          g_effectiveCap);
+    logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
+         g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
+         g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
     for (int i = 0; i < g_planCount; ++i) {
         char models[320];
         models[0] = 0;
@@ -900,9 +1603,9 @@ void startWar() {
 }
 
 void stopWar(const char* reason) {
-    if (!g_warActive && ownedPedCount() == 0) {
+    if (!g_warActive && ownedPedCount() == 0 && g_cars.empty()) {
         // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
-        logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 blips, 0 sides reset");
+        logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 cars, 0 blips, 0 sides reset");
         if (reason) note(reason);
         return;
     }
@@ -929,6 +1632,8 @@ void stopWar(const char* reason) {
     const int pushes = g_pushes;
     const int wavesSent = g_wavesSent;
     const int spawned = g_spawnedTotal;
+    const int carsSent = g_carsSent, carsArrived = g_carsArrived;
+    const int carsGaveUp = g_carsGaveUp, carsUnloaded = g_carsUnloaded;
 
     g_warActive = false;
     g_cancelSpawn = true;
@@ -941,6 +1646,10 @@ void stopWar(const char* reason) {
         if (f.blip > 0) ++blips;
         removeBlip(f);
     }
+    // Cars go on every stop path too; despawn evicts whoever is still inside.
+    int carBlips = 0;
+    const int cars = cleanupCars(&carBlips);
+    blips += carBlips;
 
     std::vector<Fighter> doomed;
     doomed.swap(g_fighters);
@@ -953,7 +1662,8 @@ void stopWar(const char* reason) {
     for (const Fighter& f : doomed)
         if (handleValid(f.h)) ++peds;
     cleanupNow(doomed);
-    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sidesReset);
+    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d blips, %d sides reset", peds, cars, blips,
+         sidesReset);
 
     if (winner >= 0 && !tie)
         logf(KEROSENE_LOG_INFO, "war ended (%s): winner faction %d (%s), duration %.0f s, deaths %d", reason,
@@ -973,6 +1683,8 @@ void stopWar(const char* reason) {
              deathsPer[kAnimalFaction]);
     logf(KEROSENE_LOG_INFO, "results: ped_accuracy %d ok/%d failed, blip_colour %d ok/%d failed, wanted_clear %d",
          g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
+    logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
+         carsUnloaded);
     if (reason) note(reason);
 }
 
@@ -1231,13 +1943,20 @@ void tickWar(double dt) {
             if (i) std::strncat(perText, ", ", sizeof perText - std::strlen(perText) - 1);
             std::strncat(perText, per[i], sizeof perText - std::strlen(perText) - 1);
         }
+        int activeCars = 0;
+        for (const CarRun& c : g_cars)
+            if (c.state != CAR_EMPTY) ++activeCars;
         const int wanted = g_api->wanted_get(g_api->context);
         logf(KEROSENE_LOG_INFO,
-             "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, wanted %d",
-             g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, wanted);
+             "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
+             "wanted %d",
+             g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
+             g_carsSent, wanted);
     }
 
     updateWaves(dt);
+    updateCarWaves(dt);
+    updateCars(dt);
 
     if (g_stalemateTimer >= 10.0) {
         g_stalemateTimer = 0.0;
@@ -1284,7 +2003,7 @@ void KEROSENE_CALL missingWorldText(void*, char* out, uint32_t capacity) {
 }
 
 void KEROSENE_CALL carInfoText(void*, char* out, uint32_t capacity) {
-    std::snprintf(out, capacity, "%s", "Reinforcements by car: coming later");
+    std::snprintf(out, capacity, "%s", "Needs Kerosene with vehicle World API");
 }
 
 void KEROSENE_CALL capText(void*, char* out, uint32_t capacity) {
@@ -1324,8 +2043,11 @@ void KEROSENE_CALL onCleanNow(void*) {
     for (const Fighter& f : leftovers)
         if (handleValid(f.h)) ++peds;
     const int sides = resetPlayerRelations();
+    int carBlips = 0;
+    const int cars = cleanupCars(&carBlips);
+    blips += carBlips;
     cleanupNow(leftovers);
-    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
+    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d blips, %d sides reset", peds, cars, blips, sides);
     note("Ped War: cleanup done.");
 }
 
@@ -1347,6 +2069,12 @@ void KEROSENE_CALL onWaveInterval(void*, int32_t value) { g_waveInterval = clamp
 void KEROSENE_CALL onWaveSize(void*, int32_t value) { g_waveSize = clampInt(value, 1, 8); }
 void KEROSENE_CALL onMaxAliveWave(void*, int32_t value) { g_maxAliveWave = clampInt(value, 4, 40); }
 void KEROSENE_CALL onMaxTotal(void*, int32_t value) { g_maxTotal = clampInt(value, 8, 48); }
+void KEROSENE_CALL onCarWaves(void*, int32_t value) { g_carWaves = value ? 1 : 0; }
+void KEROSENE_CALL onCarInterval(void*, int32_t value) { g_carInterval = clampInt(value, 30, 180); }
+void KEROSENE_CALL onCarsPerWave(void*, int32_t value) { g_carsPerWave = clampInt(value, 1, 3); }
+void KEROSENE_CALL onCrewPerCar(void*, int32_t value) { g_crewPerCar = clampInt(value, 2, 4); }
+void KEROSENE_CALL onMaxCarsAlive(void*, int32_t value) { g_maxCarsAlive = clampInt(value, 1, 6); }
+void KEROSENE_CALL onPoliceCars(void*, int32_t value) { g_policeCars = value ? 1 : 0; }
 void KEROSENE_CALL onRole(void*, int32_t value) {
     g_role = clampInt(value, 0, 2);
     if (g_warActive) applyPlayerRelations();
@@ -1397,7 +2125,7 @@ void buildMenus() {
 
     g_api->add_link(ctx, g_root, "War Zone", "Zone shape, end condition and timer.", g_zoneMenu);
     g_api->add_link(ctx, g_root, "Factions", "Who fights, how many, and how they fight.", g_factionsMenu);
-    g_api->add_link(ctx, g_root, "Reinforcements", "On-foot reinforcement waves.", g_reinfMenu);
+    g_api->add_link(ctx, g_root, "Reinforcements", "Reinforcement waves on foot and by car.", g_reinfMenu);
     g_api->add_link(ctx, g_root, "You", "Your role in the war.", g_youMenu);
     g_api->add_link(ctx, g_root, "Safety", "Clean up and total ped limits.", g_safetyMenu);
 
@@ -1433,8 +2161,25 @@ void buildMenus() {
                                 g_waveSize, 1, 8, 1, "%d", onWaveSize, nullptr));
         saveItem(g_api->add_int(ctx, g_reinfMenu, "Max alive", "Waves stop while this many fighters are alive (cap 40).",
                                 g_maxAliveWave, 4, 40, 1, "%d", onMaxAliveWave, nullptr));
-        g_api->add_info(ctx, g_reinfMenu, "Reinforcements", "Vehicles are not in this version.", carInfoText,
-                        nullptr);
+        if (hasCars()) {
+            saveItem(g_api->add_toggle(ctx, g_reinfMenu, "Car waves",
+                                       "Send cars with an armed crew toward the fighting now and then.",
+                                       g_carWaves, onCarWaves, nullptr));
+            saveItem(g_api->add_int(ctx, g_reinfMenu, "Car interval", "Seconds between car waves.",
+                                    g_carInterval, 30, 180, 10, "%d s", onCarInterval, nullptr));
+            saveItem(g_api->add_int(ctx, g_reinfMenu, "Cars per wave", "How many cars each wave brings (1-3).",
+                                    g_carsPerWave, 1, 3, 1, "%d", onCarsPerWave, nullptr));
+            saveItem(g_api->add_int(ctx, g_reinfMenu, "Crew per car", "Armed crew in each car (2-4).",
+                                    g_crewPerCar, 2, 4, 1, "%d", onCrewPerCar, nullptr));
+            saveItem(g_api->add_int(ctx, g_reinfMenu, "Max cars alive",
+                                    "Stop sending cars at this many (cap 12).", g_maxCarsAlive, 1, 6, 1, "%d",
+                                    onMaxCarsAlive, nullptr));
+            saveItem(g_api->add_toggle(ctx, g_reinfMenu, "Police cars",
+                                       "One car per wave is a police car with law crew.", g_policeCars,
+                                       onPoliceCars, nullptr));
+        } else {
+            g_api->add_info(ctx, g_reinfMenu, "Car waves", "Vehicle reinforcements.", carInfoText, nullptr);
+        }
     }
 
     if (g_youMenu) {
@@ -1503,6 +2248,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     if (api->register_tick(ctx, [](void*, double dt) {
             drainPending();
+            drainCars();
             if (g_warActive && g_live) tickWar(dt);
         }, nullptr) != KEROSENE_OK)
         return KEROSENE_ERROR;
@@ -1536,8 +2282,12 @@ void addonShutdown() {
         for (const Fighter& f : doomed)
             if (handleValid(f.h)) ++peds;
         const int sides = resetPlayerRelations();
+        int carBlips = 0;
+        const int cars = cleanupCars(&carBlips);
+        blips += carBlips;
         cleanupNow(doomed);
-        logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
+        logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d blips, %d sides reset", peds, cars, blips,
+             sides);
     }
     g_fighters.clear();
     g_warActive = false;

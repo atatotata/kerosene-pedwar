@@ -57,7 +57,12 @@ Addons > Ped War
     Wave interval                      20-120 s
     Peds per wave                      1-8
     Max alive                          same limit the waves respect (default 32, cap 40)
-    Reinforcements by car              info row: "Reinforcements by car: coming later"
+    Car waves                          on/off (default off; needs the vehicle World API)
+    Car interval                       30-180 s (default 60)
+    Cars per wave                      1-3 (default 1)
+    Crew per car                       2-4 (default 2)
+    Max cars alive                     stop sending at this many; hard cap 12 (default 3)
+    Police cars                        one car per wave is law with police crew (default off)
   You >
     Role                               Watching | Join faction A | Target (default Watching)
     Keep wanted down                   on/off (default on)
@@ -86,14 +91,40 @@ Addons > Ped War
 - Animals use `ped_go_to` toward the prey and `ped_fight` inside 6 m. Flee is never used.
 - Stalemate push: if 10 s pass without a death and total HP barely moves, every other fighter of each side
   is sent toward the enemy centroid.
-- End conditions stop the war and despawn every owned ped; so do Stop War, Clean up now, Effects Off and
-  addon shutdown. Every one of those paths reports the same `pedwar: cleanup removed P peds, B blips,
-  S sides reset` line. `Keep wanted down` calls `wanted_clear` at most once a second, only when the player had
-  a zero wanted level when the war began.
+- End conditions stop the war and despawn every owned ped and car; so do Stop War, Clean up now, Effects Off
+  and addon shutdown. Every one of those paths reports the same `pedwar: cleanup removed P peds, C cars,
+  B blips, S sides reset` line. `Keep wanted down` calls `wanted_clear` at most once a second, only when the
+  player had a zero wanted level when the war began.
 - Faction blips use distinct game colours through `blip_colour` (red, green, blue, yellow, purple) when the
   call is present; otherwise they fall back to distinct blip sprites.
 - Without `player_side_relation`, player role is driven by target selection as a fallback: Watching excludes
   the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player.
+
+## Vehicle waves
+
+Car waves (default **off**) send a small crewed car toward the fighting on their own timer, independent of the
+foot waves. A worker job finds a road node `1.0-1.5 x zone radius` from the zone centre, out of sight and
+biased toward the reinforced faction's anchor, then calls `spawn_vehicle_crew` with the node heading.
+
+Each car has a small state machine:
+
+- **Settle** — `vehicle_prepare`, then wait 1.5 s on the tick timer (the API wants 600 ms before driving).
+- **Drive** — repeated `road_node_toward(car, zone centre, 40, 80)` staging points until inside `0.6 x radius`,
+  then the road node nearest the zone centre, with `vehicle_drive_to_ex` at 18 m/s, stop range 6 m.
+  A 1 s watch reads `vehicle_info`: below 1 m/s for 3 s re-issues the drive normal → rush → avoid, then
+  wanders for 5 s and retries. After 35 s of driving the car gives up wherever it is.
+- **Unload** — `vehicle_unload`; 2 s later the surviving crew become ordinary fighters (same side, combat
+  style, accuracy, weapon set, retarget and world-ped cap as everyone else).
+- **Empty** — the car stays as cover until the war ends. If the empty cars would exceed **Max cars alive**,
+  the oldest empty one is despawned. A car whose vehicle disappears or whose driver dies is unloaded and
+  converted immediately.
+
+Cars are limited to `min(Max cars alive, 12)` at once and their crew is budgeted against the same
+`min(Max total, 48)` ped cap as the fighters; a wave that would not fit is skipped and logged. A
+`KEROSENE_LIMIT` stops car waves for the rest of the war (one warning). When **Police cars** is on, the first
+car of each wave is a police car with law crew: it reinforces the war's law faction when there is one, and
+otherwise joins a dedicated police side that hates every faction. With **Faction blips** on, a car gets the
+same sprite and colour as its faction.
 
 ## World-ped cap
 
@@ -112,16 +143,24 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   waves, max alive, max total, cap) and the gang/model names chosen for each faction.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
-- Every 5 s: alive/dead per faction, total spawned, pushes, waves and the player's wanted level.
-- War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves, plus
-  `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
+- Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent and the player's wanted
+  level.
+- Cars: `car wave N: k car(s) for faction f`, one line per spawn (`car N (<model>, faction f, crew c) spawned
+  on road node d m from zone`), state transitions, `car N: arrived|gave up after s (re-issues r, best d m)`
+  and `car N: unloaded n/c`.
+- War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
+  `cars sent/arrived/gave up/unloaded`, plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number
+  of `wanted_clear` calls.
 - Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with
-  peds, blips and sides reset.
+  peds, cars, blips and sides reset.
 
 ## Known limits / World API gaps
 
-- **Vehicles:** reinforcements by car are not implemented; the submenu has only foot waves and an info row
-  saying so. There is no vehicle reinforcement path yet.
+- **Vehicles:** car waves need the World API vehicle extension (`find_road_spawn`, `road_node_toward`,
+  `vehicle_prepare`, `vehicle_drive_to_ex`, `vehicle_wander`, `vehicle_info`, `vehicle_unload`). On a Kerosene
+  without it the car rows are replaced by `Needs Kerosene with vehicle World API` and car waves never run.
+- **Crew models:** `spawn_vehicle_crew` picks the crew model from a world category, so car crew are the game's
+  law/gang/ambient models for the faction type rather than the exact faction ped list used on foot.
 - **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on
   stop; Ped War simply stops clearing it.
 - **Catalogue API:** there is no ped-catalogue API, so faction model names are embedded and hashed in the
