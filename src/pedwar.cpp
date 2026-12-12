@@ -11,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -165,6 +166,11 @@ KeroVec3 g_zoneCentre{};
 KeroVec3 g_spawnCentre{};
 float g_spawnMin = 48.f, g_spawnMax = 96.f;
 KeroVec3 g_anchor[kMaxFactions];
+float g_sectorAngle[kMaxFactions] = {};  // radians, one angular sector per faction, rotated per war
+std::vector<KeroVec3> g_usedSpawnPositions;  // real ped positions spawned this war (addon-side separation)
+std::mutex g_spawnPosMutex;
+std::atomic<unsigned> g_spawnSerial{0};
+int g_stackedSpawns = 0;
 bool g_styleDirty = false;
 KeroHandle g_player = KEROSENE_HANDLE_NONE;
 bool g_havePlayer = false;
@@ -202,7 +208,7 @@ constexpr int kCarHardLimit = 12;  // KEROSENE_MAX_WORLD_VEHICLES
 constexpr float kCarSpeed = 18.f;
 constexpr float kCarStopRange = 6.f;
 constexpr float kCarArriveFactor = 0.6f;
-constexpr double kCarSettleSeconds = 1.5;
+constexpr double kCarSettleSeconds = 3.0;
 constexpr double kCarWatchSeconds = 1.0;
 constexpr double kCarStallSeconds = 3.0;
 constexpr double kCarWanderSeconds = 5.0;
@@ -227,6 +233,7 @@ struct CarRun {
     bool wandering = false;
     bool planning = false;
     KeroVec3 target{};
+    KeroVec3 goal{};  // the reinforced faction's anchor: arrive and unload here, not at the zone centre
     KeroVec3 pos{};
     float speed = 0.f;
     bool exists = true;
@@ -266,6 +273,8 @@ std::atomic<int> g_carJobs{0};     // spawn jobs in flight
 std::atomic<int> g_carReserve{0};  // crew of those jobs, budgeted before they exist
 std::atomic<bool> g_carLimitHit{false};
 int g_carSerial = 0, g_carEmptySeq = 0;
+std::vector<KeroVec3> g_carNodeUses;  // car road nodes reserved/used this war (>= 8 m apart)
+std::mutex g_carNodeMutex;
 int g_carsSent = 0, g_carsArrived = 0, g_carsGaveUp = 0, g_carsUnloaded = 0;
 int g_carWavesSent = 0;
 int g_carStyle[kSideCount] = {};
@@ -287,6 +296,44 @@ unsigned rnd() {
     return g_rndState >> 8;
 }
 float rndAngle() { return float(rnd() % 3600u) * 0.1f * (kPi / 180.f); }
+float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// Kerosene may or may not have the 0.2.1 placement extension yet; use it only when the header declares it, and
+// keep q.size = sizeof q so an older engine sees only the fields it knows.
+template <typename T, typename = void>
+struct HasSpawnSeed : std::false_type {};
+template <typename T>
+struct HasSpawnSeed<T, std::void_t<decltype(std::declval<T&>().seed)>> : std::true_type {};
+template <typename T, typename = void>
+struct HasSpawnSeparation : std::false_type {};
+template <typename T>
+struct HasSpawnSeparation<T, std::void_t<decltype(std::declval<T&>().min_separation)>> : std::true_type {};
+template <typename T, typename = void>
+struct HasSpawnAvoidPlayer : std::false_type {};
+template <typename T>
+struct HasSpawnAvoidPlayer<T, std::void_t<decltype(std::declval<T&>().avoid_player)>> : std::true_type {};
+
+void setSpawnHints(KeroSpawnQuery& q, uint32_t seed) {
+    if constexpr (HasSpawnSeed<KeroSpawnQuery>::value) q.seed = seed;
+    if constexpr (HasSpawnSeparation<KeroSpawnQuery>::value) q.min_separation = 2.0f;
+    if constexpr (HasSpawnAvoidPlayer<KeroSpawnQuery>::value) q.avoid_player = 8.0f;
+    (void)q;
+    (void)seed;
+}
+
+// Faction sectors: one slice of the circle per faction, rotated by a random base each war. Anchors sit
+// clamp(0.5 x radius, 20, 60) m from the zone centre so a group deploys inside the loaded range.
+float anchorDistance() { return clampf(float(g_radius) * 0.5f, 20.f, 60.f); }
+float perPedRadius() { return std::max(3.f, std::min(25.f, float(g_radius) * 0.35f)); }
+KeroVec3 factionAnchor(int faction, const KeroVec3& centre) {
+    const float a = g_sectorAngle[faction];
+    const float d = anchorDistance();
+    KeroVec3 p{};
+    p.x = centre.x + std::cos(a) * d;
+    p.y = centre.y + std::sin(a) * d;
+    p.z = centre.z;
+    return p;
+}
 
 constexpr uint64_t kMurmurC1 = 0x87c37b91114253d5ULL;
 constexpr uint64_t kMurmurC2 = 0x4cf5ad432745937fULL;
@@ -498,7 +545,9 @@ bool areEnemies(int a, int b) {
 // ---- factions -----------------------------------------------------------------------------------
 void fillPlan(FactionPlan& p, int type, int index, int gangStart) {
     p.type = type;
-    p.camp = index % 2;
+    // Gangs vs Police is a two-camp war: one police faction (the last index) against every gang, so all gangs
+    // are neutral to each other instead of the odd/even alternation splitting them into two camps.
+    p.camp = (g_formation == 1) ? (type == FT_LAW ? 1 : 0) : index % 2;
     if (type == FT_ANIMAL) {
         p.label = "Animals";
         p.models = kAnimalModels;
@@ -549,7 +598,8 @@ void buildPlans() {
     for (int i = 0; i < g_planCount; ++i) {
         int type = FT_GANG;
         if (g_formation == 1) {
-            type = (i % 2 == 0) ? FT_GANG : FT_LAW;
+            // Exactly one law faction, and it is the last index; the rest are distinct gangs.
+            type = (i == g_planCount - 1) ? FT_LAW : FT_GANG;
         } else if (g_formation == 2) {
             int pick = int(rnd() % 3u);
             if (i > 0 && pick == g_plans[i - 1].type) pick = (pick + 1) % 3;
@@ -649,18 +699,25 @@ int resetPlayerRelations() {
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
 // Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
 // which callers must treat as "stop this wave", not "retry".
-int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& centre, float minRadius,
-                 float maxRadius, std::vector<Fighter>& out) {
+int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
+                 float maxRadius, unsigned epoch, std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const char* name = plan.models[modelIndex % plan.modelCount];
+    const unsigned serial = g_spawnSerial.fetch_add(1);
+    // Golden-angle pre-jitter: two peds never send an identical query centre to the placement helper.
+    const float jitterAngle = float(serial) * 2.39996323f;
+    const float jitterRadius = 2.f + float((serial * 2654435761u) % 4001u) / 1000.f;  // 2-6 m
     KeroSpawnQuery q{};
     q.size = sizeof q;
     q.mode = KEROSENE_SPAWN_FOOT;
     q.flags = KEROSENE_SPAWN_AVOID_ROAD | KEROSENE_SPAWN_AVOID_ROOF | KEROSENE_SPAWN_USE_PLACEMENT;
-    q.centre = centre;
+    q.centre = anchor;
+    q.centre.x += std::cos(jitterAngle) * jitterRadius;
+    q.centre.y += std::sin(jitterAngle) * jitterRadius;
     q.min_radius = minRadius;
     q.max_radius = maxRadius;
     q.enemy = KEROSENE_HANDLE_NONE;
+    setSpawnHints(q, epoch * 1000u + serial);
     KeroHandle h = KEROSENE_HANDLE_NONE;
     const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
     if (rc != KEROSENE_OK || !handleValid(h)) return rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
@@ -673,9 +730,42 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
     f.configured = false;
     f.accuracy = randomAccuracy();
     f.hp = 100.f;
-    f.pos = q.centre;
+    // Read the real position: the query is a request, placement decides where the ped actually stands.
+    KeroPedInfoV1 info{};
+    info.size = sizeof info;
+    f.pos = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
+    // Addon-side separation telemetry, independent of any engine-side min_separation support.
+    {
+        std::lock_guard<std::mutex> lock(g_spawnPosMutex);
+        for (const KeroVec3& used : g_usedSpawnPositions) {
+            if (dist3(f.pos, used) < 1.5f) {
+                ++g_stackedSpawns;
+                logf(KEROSENE_LOG_WARNING, "stacked spawn %d: faction %d within 1.5 m of an earlier ped",
+                     g_stackedSpawns, faction);
+                break;
+            }
+        }
+        g_usedSpawnPositions.push_back(f.pos);
+    }
     out.push_back(f);
     return KEROSENE_OK;
+}
+
+// Per-batch placement telemetry: how many of each faction landed, at what anchor distance and how wide a spread.
+void logSpawnBatch(const std::vector<Fighter>& batch, const KeroVec3& zone, const KeroVec3 anchors[kMaxFactions]) {
+    for (int fac = 0; fac <= kAnimalFaction; ++fac) {
+        KeroVec3 pos[kSpawnBatch];
+        int n = 0;
+        for (const Fighter& f : batch)
+            if (f.faction == fac && n < kSpawnBatch) pos[n++] = f.pos;
+        if (n == 0) continue;
+        float spread = 0.f;
+        for (int i = 0; i < n; ++i)
+            for (int j = i + 1; j < n; ++j) spread = std::max(spread, dist3(pos[i], pos[j]));
+        const float anchorDist = fac < kMaxFactions ? dist3(anchors[fac], zone) : 0.f;
+        logf(KEROSENE_LOG_INFO, "faction %d spawned %d at anchor %.0f m (spread %.1f m)", fac, n, anchorDist,
+             spread);
+    }
 }
 
 void despawnBatch(const std::vector<Fighter>& batch) {
@@ -717,6 +807,7 @@ struct StartCtx {
     int animalsDone = 0;
     int made = 0;         // fighters this deployment has spawned in total
     KeroVec3 centre;
+    KeroVec3 anchors[kMaxFactions];
     float minRadius;
     float maxRadius;
 };
@@ -737,7 +828,8 @@ void startJob(void* user) {
                 ctx->k = 0;
                 continue;
             }
-            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->centre, ctx->minRadius, ctx->maxRadius, batch);
+            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], 3.f, perPedRadius(), epoch,
+                                        batch);
             ++ctx->k;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -750,7 +842,7 @@ void startJob(void* user) {
             }
         } else if (ctx->animalsDone < ctx->animals) {
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
-                                        ctx->minRadius, ctx->maxRadius, batch);
+                                        ctx->minRadius, ctx->maxRadius, epoch, batch);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -766,6 +858,7 @@ void startJob(void* user) {
         }
     }
     const bool more = ctx->fi < ctx->planCount || ctx->animalsDone < ctx->animals;
+    logSpawnBatch(batch, ctx->centre, ctx->anchors);
     commitBatch(batch, epoch);
     if (stale() || stopped || !more) {
         if (!stale() && !stopped && ctx->made == 0) g_spawnFailed = true;
@@ -784,9 +877,8 @@ struct WaveCtx {
     int modelOffset;
     int done = 0;
     FactionPlan plan;
-    KeroVec3 centre;
-    float minRadius;
-    float maxRadius;
+    KeroVec3 anchor;
+    KeroVec3 anchors[kMaxFactions];
     unsigned epoch;
 };
 
@@ -799,8 +891,8 @@ void waveJob(void* user) {
     int inBatch = 0;
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
-        const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->centre,
-                                    ctx->minRadius, ctx->maxRadius, batch);
+        const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor, 3.f,
+                                    perPedRadius(), epoch, batch);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -809,6 +901,7 @@ void waveJob(void* user) {
         }
         if (rc == KEROSENE_OK) ++inBatch;
     }
+    logSpawnBatch(batch, g_zoneCentre, ctx->anchors);
     commitBatch(batch, epoch);
     const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
     if (stopped || stale || ctx->done >= ctx->count) {
@@ -969,27 +1062,33 @@ void removeCarBlip(CarRun& c) {
     c.blip = 0;
 }
 
-// A road node on the ring around the zone, biased toward the reinforced faction's anchor when one is available.
-bool findCarNode(const KeroVec3& centre, const KeroVec3& anchor, float radius, KeroVec3* pos, float* heading) {
-    auto query = [&](const KeroVec3& at, float minr, float maxr) {
-        KeroSpawnQuery q{};
-        q.size = sizeof q;
-        q.mode = KEROSENE_SPAWN_ROAD;
-        q.flags = KEROSENE_SPAWN_OUT_OF_SIGHT | KEROSENE_SPAWN_USE_PLACEMENT;
-        q.centre = at;
-        q.min_radius = minr;
-        q.max_radius = maxr;
-        q.enemy = KEROSENE_HANDLE_NONE;
-        return g_api->find_road_spawn(g_api->context, &q, pos, heading) == KEROSENE_OK;
-    };
-    KeroVec3 biased = centre;
-    biased.x += (anchor.x - centre.x) * 0.35f;
-    biased.y += (anchor.y - centre.y) * 0.35f;
-    if (query(biased, radius, radius * 1.4f)) {
-        const float d = dist3(*pos, centre);
-        if (d >= radius * 0.9f && d <= radius * 1.6f) return true;
-    }
-    return query(centre, radius, radius * 1.5f);
+// A road node around a point in the reinforced faction's sector direction, 60-150 m from the player.
+bool findCarNode(const KeroVec3& zone, float sectorAngle, float radius, uint32_t seed, KeroVec3* pos,
+                 float* heading) {
+    const float dist = clampf(radius + 40.f, 60.f, 150.f);
+    KeroVec3 at{};
+    at.x = zone.x + std::cos(sectorAngle) * dist;
+    at.y = zone.y + std::sin(sectorAngle) * dist;
+    at.z = zone.z;
+    KeroSpawnQuery q{};
+    q.size = sizeof q;
+    q.mode = KEROSENE_SPAWN_ROAD;
+    q.flags = KEROSENE_SPAWN_OUT_OF_SIGHT | KEROSENE_SPAWN_USE_PLACEMENT;
+    q.centre = at;
+    q.min_radius = 0.f;
+    q.max_radius = 40.f;
+    q.enemy = KEROSENE_HANDLE_NONE;
+    setSpawnHints(q, seed);
+    return g_api->find_road_spawn(g_api->context, &q, pos, heading) == KEROSENE_OK;
+}
+
+// Cars in one wave must not share (or nearly share) a node: reserve each chosen node until the war ends.
+bool reserveCarNode(const KeroVec3& p) {
+    std::lock_guard<std::mutex> lock(g_carNodeMutex);
+    for (const KeroVec3& used : g_carNodeUses)
+        if (dist3(p, used) < 8.f) return false;
+    g_carNodeUses.push_back(p);
+    return true;
 }
 
 struct CarSpawnCtx {
@@ -1001,6 +1100,8 @@ struct CarSpawnCtx {
     char modelName[32] = {};
     KeroVec3 centre{};
     KeroVec3 anchor{};
+    float sector = 0.f;
+    uint32_t seed = 0;
     float radius = 120.f;
 };
 
@@ -1020,9 +1121,18 @@ void carSpawnJob(void* user) {
     }
     KeroVec3 pos{};
     float heading = 0.f;
-    if (!findCarNode(ctx->centre, ctx->anchor, ctx->radius, &pos, &heading)) {
-        logf(KEROSENE_LOG_WARNING, "car: no road node %.0f-%.0f m from the zone", ctx->radius,
-             ctx->radius * 1.5f);
+    bool gotNode = false;
+    for (int attempt = 0; attempt < 5 && !stale(); ++attempt) {
+        if (!findCarNode(ctx->centre, ctx->sector, ctx->radius, ctx->seed + unsigned(attempt) * 7919u, &pos,
+                         &heading))
+            continue;
+        if (reserveCarNode(pos)) {
+            gotNode = true;
+            break;
+        }
+    }
+    if (!gotNode) {
+        logf(KEROSENE_LOG_WARNING, "car: no free road node 60-150 m from the zone in the faction sector");
         abandon();
         return;
     }
@@ -1045,23 +1155,13 @@ void carSpawnJob(void* user) {
         abandon();
         return;
     }
-    // Staging point 40-80 m toward the zone, and the road node nearest the zone centre as the final target.
-    KeroVec3 stage = ctx->centre;
+    // First drive order heads toward the reinforced faction's anchor; the car stops and unloads at the anchor.
+    KeroVec3 stage = ctx->anchor;
     float nodeHeading = heading;
-    if (g_api->road_node_toward(g_api->context, pos, ctx->centre, 40.f, 80.f, &stage, &nodeHeading) != KEROSENE_OK)
-        stage = ctx->centre;
-    KeroVec3 finalTarget = ctx->centre;
-    KeroSpawnQuery zq{};
-    zq.size = sizeof zq;
-    zq.mode = KEROSENE_SPAWN_ROAD;
-    zq.flags = 0;
-    zq.centre = ctx->centre;
-    zq.min_radius = 0.f;
-    zq.max_radius = 25.f;
-    zq.enemy = KEROSENE_HANDLE_NONE;
-    KeroVec3 node{};
-    float finalHeading = 0.f;
-    if (g_api->find_road_spawn(g_api->context, &zq, &node, &finalHeading) == KEROSENE_OK) finalTarget = node;
+    if (g_api->road_node_toward(g_api->context, pos, ctx->anchor, 40.f, 80.f, &stage, &nodeHeading) !=
+        KEROSENE_OK)
+        stage = ctx->anchor;
+    const KeroVec3 finalTarget = ctx->anchor;
 
     if (stale()) {
         g_api->despawn(g_api->context, veh);  // evicts the crew with it
@@ -1079,7 +1179,7 @@ void carSpawnJob(void* user) {
     r.pos = pos;
     r.stage = stage;
     r.final = finalTarget;
-    r.useFinal = r.spawnDist <= kCarArriveFactor * ctx->radius;
+    r.useFinal = false;
     std::snprintf(r.model, sizeof r.model, "%s", ctx->modelName);
     {
         std::lock_guard<std::mutex> lock(g_carMutex);
@@ -1131,7 +1231,7 @@ void requestCarStage(CarRun& c) {
     ctx->epoch = g_warEpoch.load();
     ctx->veh = c.veh;
     ctx->from = c.pos;
-    ctx->centre = g_zoneCentre;
+    ctx->centre = c.goal;
     ctx->radius = float(g_radius);
     c.planning = true;
     if (g_api->post_job(g_api->context, "Ped War: car stage", carStageJob, ctx) != KEROSENE_OK) {
@@ -1242,6 +1342,7 @@ void drainCars() {
         c.pos = r.pos;
         c.bestDist = r.spawnDist;
         c.target = r.useFinal ? r.final : r.stage;
+        c.goal = r.final;
         std::snprintf(c.model, sizeof c.model, "%s", r.model);
         g_api->vehicle_prepare(g_api->context, c.veh);
         // Crew get side, combat style, accuracy and the heavy loadout now; the fight order waits until they
@@ -1323,11 +1424,21 @@ void updateCars(double dt) {
         c.stateTimer += dt;
         if (c.state == CAR_SETTLE) {
             if (c.stateTimer >= kCarSettleSeconds) {
+                carWatch(c);
+                if (!c.exists) {
+                    abandonCar(c, "vehicle gone");
+                    ++i;
+                    continue;
+                }
+                if (!c.driverOk) {
+                    ++i;  // keep waiting: the first drive order goes out only once a driver is seated
+                    continue;
+                }
                 c.state = CAR_DRIVE;
                 c.stateTimer = 0.0;
                 c.watchTimer = kCarWatchSeconds;  // take a reading on the first drive tick
-                logf(KEROSENE_LOG_INFO, "car %d: drive (stage %.0f m from zone)", c.index,
-                     double(dist3(c.target, g_zoneCentre)));
+                logf(KEROSENE_LOG_INFO, "car %d: drive (stage %.0f m from the anchor)", c.index,
+                     double(dist3(c.target, c.goal)));
                 issueCarDrive(c, c.target);
             }
             ++i;
@@ -1350,8 +1461,8 @@ void updateCars(double dt) {
                     ++i;
                     continue;
                 }
-                const float dz = dist3(c.pos, g_zoneCentre);
-                if (dz <= kCarArriveFactor * float(g_radius) || (c.speed < 1.f && dz <= float(g_radius))) {
+                const float dgoal = dist3(c.pos, c.goal);
+                if (dgoal <= 12.f || (c.speed < 1.f && dgoal <= 30.f)) {
                     endCarDrive(c, true);
                     ++i;
                     continue;
@@ -1497,8 +1608,12 @@ void updateCarWaves(double dt) {
         ctx->crew = clampInt(g_crewPerCar, 2, kCarCrewCap);
         ctx->model = carModelKey(type, name);
         std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+        const int sectorFaction = (side >= 0 && side < g_planCount) ? side : faction;
         ctx->centre = g_zoneCentre;
-        ctx->anchor = faction < kMaxFactions ? g_anchor[faction] : g_zoneCentre;
+        ctx->anchor = (side >= 0 && side < g_planCount) ? g_anchor[side] : g_anchor[faction];
+        ctx->sector = (side >= 0 && side < kMaxFactions) ? g_sectorAngle[side]
+                                                         : g_sectorAngle[sectorFaction] + kPi;
+        ctx->seed = g_warEpoch.load() * 1000u + unsigned(g_carsSent + 1);
         ctx->radius = float(g_radius);
         g_carJobs.fetch_add(1);
         g_carReserve.fetch_add(ctx->crew);
@@ -1602,13 +1717,24 @@ void startWar() {
     g_carLimitHit = false;
     g_carJobs = 0;
     g_carReserve = 0;
+    g_spawnSerial = 0;
+    g_stackedSpawns = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_spawnPosMutex);
+        g_usedSpawnPositions.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_carNodeMutex);
+        g_carNodeUses.clear();
+    }
 
     const float step = 2.f * kPi / float(std::max(1, g_planCount));
+    const float sectorBase = rndAngle();
+    for (int i = 0; i < kMaxFactions; ++i) g_sectorAngle[i] = sectorBase + step * float(i);
     for (int i = 0; i < g_planCount; ++i) {
-        const float a = step * float(i) + 0.37f * float(g_warSerial);
-        g_anchor[i].x = g_zoneCentre.x + std::cos(a) * float(g_radius) * 0.6f;
-        g_anchor[i].y = g_zoneCentre.y + std::sin(a) * float(g_radius) * 0.6f;
-        g_anchor[i].z = g_zoneCentre.z;
+        g_anchor[i] = factionAnchor(i, g_zoneCentre);
+        logf(KEROSENE_LOG_INFO, "faction %d: sector %.0f deg, anchor %.0f m from zone", i,
+             double(g_sectorAngle[i] * 180.f / kPi), double(dist3(g_anchor[i], g_zoneCentre)));
     }
 
     applyRelations();
@@ -1659,6 +1785,7 @@ void startWar() {
     ctx->animalPlan = g_animalPlan;
     ctx->animals = g_animalCount;
     ctx->centre = g_spawnCentre;
+    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = g_anchor[i];
     ctx->minRadius = g_spawnMin;
     ctx->maxRadius = g_spawnMax;
     if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
@@ -1980,14 +2107,16 @@ void updateWaves(double dt) {
     KeroVec3 centre = g_zoneCentre;
     if (g_zoneMode == 1 && g_api->player_pos(g_api->context, &centre) != KEROSENE_OK) centre = g_zoneCentre;
 
+    KeroVec3 anchors[kMaxFactions];
+    for (int i = 0; i < kMaxFactions; ++i) anchors[i] = factionAnchor(i, centre);
+
     WaveCtx* ctx = new WaveCtx;
     ctx->faction = faction;
     ctx->count = count;
     ctx->modelOffset = g_waveIndex;
     ctx->plan = g_plans[faction];
-    ctx->centre = centre;
-    ctx->minRadius = g_spawnMin;
-    ctx->maxRadius = g_spawnMax;
+    ctx->anchor = anchors[faction];
+    for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
     ctx->epoch = g_warEpoch.load();
     g_waveIndex += count;
     if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) {
@@ -2022,7 +2151,10 @@ void tickWar(double dt) {
     if (g_zoneMode == 1 && g_zoneTimer >= 0.5) {
         g_zoneTimer = 0.0;
         KeroVec3 at{};
-        if (g_api->player_pos(g_api->context, &at) == KEROSENE_OK) g_zoneCentre = at;
+        if (g_api->player_pos(g_api->context, &at) == KEROSENE_OK) {
+            g_zoneCentre = at;
+            for (int i = 0; i < g_planCount; ++i) g_anchor[i] = factionAnchor(i, g_zoneCentre);
+        }
     }
 
     if (g_pollTimer >= 0.5) {
@@ -2427,7 +2559,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.2.0");
+    std::snprintf(out->version, sizeof out->version, "0.2.1");
     return KEROSENE_OK;
 }
 
