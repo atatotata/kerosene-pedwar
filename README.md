@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.2.1**.
+Current version: **0.2.2**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -54,6 +54,9 @@ Addons > Ped War
                                        its own subset (default off)
     Include animals                    extra hostile animal pack (default off)
     Combat style                       Assault | Stand | Cover
+    Spawn near cover                   prefer spots shielded from the nearest enemy;
+                                       may be slightly slower (default off; needs a
+                                       newer Kerosene, else an info row says so)
   Reinforcements >
     Foot waves                         on/off (default off)
     Wave interval                      20-120 s
@@ -88,6 +91,13 @@ Addons > Ped War
   header provides those fields. `q.size` is always `sizeof q`, so an older Kerosene simply sees the short struct.
   After every spawn the addon reads the real `ped_info` position and keeps the war's spawn list: a result within
   1.5 m of an earlier ped logs `pedwar: stacked spawn N` (counted) even if the engine did not separate it.
+- **Spawn near cover** (default off, 0.2.2) sets `KEROSENE_SPAWN_PREFER_COVER` and `cover_from` to the anchor of
+  the nearest hostile faction. The engine then prefers points whose line of sight from that anchor is blocked by an
+  obstacle within about 4 m, falling back to an open spot; the hint never fails a spawn, so it can be slightly
+  slower. Reinforcement waves use the anchors recomputed around the current zone in Follow mode. The addon still
+  sends `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT`. The field and flag are detected at compile time, so an older
+  header builds the same addon with the setting replaced by a `Needs newer Kerosene` info row. With Assault style
+  the war start logs one hint that Cover style makes use of the hint; the style is never changed automatically.
 - Formation **Gangs vs Police** uses exactly one police faction, always the last index; the other n-1 factions
   are distinct gangs (distinct model sets while enough exist). Police cars reinforce that faction, or a dedicated
   police side if the war has no law faction.
@@ -162,11 +172,12 @@ logged, and it is not retried.
 Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook.log` can be filtered:
 
 - War start: settings (intensity, factions, formation, style, role, radius, mode, end condition, duration,
-  waves, max alive, max total, cap), the gang/model names chosen for each faction, and each faction's sector
-  angle plus anchor distance.
-- Spawn batches: `pedwar: faction f spawned k at anchor d m (spread s m)`, where spread is the widest distance
-  between that batch's real `ped_info` positions. Any attempt landing within 1.5 m of an earlier ped this war
-  adds `pedwar: stacked spawn N`.
+  waves, max alive, max total, cap, spawn near cover on/off), the gang/model names chosen for each faction, each
+  faction's sector angle plus anchor distance, and, with cover on, the enemy faction anchor each faction faces
+  (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
+- Spawn batches: `pedwar: faction f spawned k at anchor d m (spread s m), cover on|off`, where spread is the
+  widest distance between that batch's real `ped_info` positions. Any attempt landing within 1.5 m of an earlier
+  ped this war adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent and the player's wanted
@@ -177,8 +188,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   on road node d m from zone`), state transitions, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
 - War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
-  `cars sent/arrived/gave up/unloaded`, plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number
-  of `wanted_clear` calls.
+  `cars sent/arrived/gave up/unloaded`, `near cover: on|off`, plus `ped_accuracy` ok/failed, `blip_colour`
+  ok/failed and the number of `wanted_clear` calls.
 - Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with
   peds, cars, blips and sides reset.
 

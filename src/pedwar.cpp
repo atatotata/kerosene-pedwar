@@ -43,6 +43,7 @@ int g_maxTotal = 40;       // cap on owned peds at once, cap 48
 int g_role = 0;            // 0 watching, 1 join faction A, 2 target
 int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at start
 int g_blips = 0;           // faction blips on/off
+int g_spawnCover = 0;      // prefer spawn points with line-of-sight cover from the nearest enemy (0.2.2)
 
 // Vehicle reinforcement settings (0.2, off by default).
 int g_carWaves = 0;        // vehicle waves on/off
@@ -199,6 +200,7 @@ std::atomic<bool> g_spawnLimitHit{false};
 int g_effectiveCap = 0;       // min(Max total, Kerosene world-ped limit) chosen at war start
 int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
 bool g_waveSkipLogged = false;
+bool g_coverHintLogged = false;
 
 // ---- vehicle wave state (0.2) -------------------------------------------------------------------
 // A car wave is a small state machine per car. Worker jobs only find road nodes and spawn; the tick settles,
@@ -312,6 +314,18 @@ template <typename T, typename = void>
 struct HasSpawnAvoidPlayer : std::false_type {};
 template <typename T>
 struct HasSpawnAvoidPlayer<T, std::void_t<decltype(std::declval<T&>().avoid_player)>> : std::true_type {};
+// 0.2.2 cover extension: the field is the reliable compile-time witness. Preference is a soft hint.
+template <typename T, typename = void>
+struct HasSpawnCoverFrom : std::false_type {};
+template <typename T>
+struct HasSpawnCoverFrom<T, std::void_t<decltype(std::declval<T&>().cover_from)>> : std::true_type {};
+
+#if defined(KEROSENE_SPAWN_PREFER_COVER)
+constexpr uint32_t kSpawnPreferCover = KEROSENE_SPAWN_PREFER_COVER;
+#else
+constexpr uint32_t kSpawnPreferCover = 32u;  // value the 0.2.2 placement extension appends after USE_PLACEMENT
+#endif
+constexpr bool kSpawnCoverSupported = HasSpawnCoverFrom<KeroSpawnQuery>::value;
 
 void setSpawnHints(KeroSpawnQuery& q, uint32_t seed) {
     if constexpr (HasSpawnSeed<KeroSpawnQuery>::value) q.seed = seed;
@@ -319,6 +333,21 @@ void setSpawnHints(KeroSpawnQuery& q, uint32_t seed) {
     if constexpr (HasSpawnAvoidPlayer<KeroSpawnQuery>::value) q.avoid_player = 8.0f;
     (void)q;
     (void)seed;
+}
+
+// Added in a template so an older header (no cover_from) still compiles: the discarded branch is never instantiated.
+template <typename Q>
+void setSpawnCoverHint(Q& q, bool on, const KeroVec3& cover) {
+    if constexpr (HasSpawnCoverFrom<Q>::value) {
+        if (on) {
+            q.flags |= kSpawnPreferCover;
+            q.cover_from = cover;
+        }
+    } else {
+        (void)q;
+        (void)on;
+        (void)cover;
+    }
 }
 
 // Faction sectors: one slice of the circle per faction, rotated by a random base each war. Anchors sit
@@ -697,10 +726,36 @@ int resetPlayerRelations() {
 }
 
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
+bool coverActive() { return g_spawnCover != 0 && kSpawnCoverSupported; }
+
+// Nearest faction anchor that is actually hostile to `faction` (same-camp factions are allies in Gangs vs Police).
+int nearestEnemyFaction(int faction, const KeroVec3& from, const KeroVec3 anchors[kMaxFactions]) {
+    int best = -1;
+    float bestD = 0.f;
+    for (int i = 0; i < g_planCount; ++i) {
+        if (i == faction) continue;
+        if (faction < kMaxFactions && sameCamp(faction, i)) continue;
+        const float d = dist3(from, anchors[i]);
+        if (best < 0 || d < bestD) {
+            best = i;
+            bestD = d;
+        }
+    }
+    return best;
+}
+
+// Once per war: Assault ignores cover, so point the player at Cover style without changing it for them.
+void noteCoverStyleHint() {
+    if (g_coverHintLogged || !coverActive() || g_combatStyle != 0) return;
+    g_coverHintLogged = true;
+    logLine(KEROSENE_LOG_INFO, "spawn near cover on with Assault style; Cover style makes use of it");
+}
+
 // Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
 // which callers must treat as "stop this wave", not "retry".
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
-                 float maxRadius, unsigned epoch, std::vector<Fighter>& out) {
+                 float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch,
+                 std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const char* name = plan.models[modelIndex % plan.modelCount];
     const unsigned serial = g_spawnSerial.fetch_add(1);
@@ -718,6 +773,10 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
     q.max_radius = maxRadius;
     q.enemy = KEROSENE_HANDLE_NONE;
     setSpawnHints(q, epoch * 1000u + serial);
+    if (coverActive()) {
+        const int enemy = nearestEnemyFaction(faction, anchor, anchors);
+        if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
+    }
     KeroHandle h = KEROSENE_HANDLE_NONE;
     const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
     if (rc != KEROSENE_OK || !handleValid(h)) return rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
@@ -763,8 +822,8 @@ void logSpawnBatch(const std::vector<Fighter>& batch, const KeroVec3& zone, cons
         for (int i = 0; i < n; ++i)
             for (int j = i + 1; j < n; ++j) spread = std::max(spread, dist3(pos[i], pos[j]));
         const float anchorDist = fac < kMaxFactions ? dist3(anchors[fac], zone) : 0.f;
-        logf(KEROSENE_LOG_INFO, "faction %d spawned %d at anchor %.0f m (spread %.1f m)", fac, n, anchorDist,
-             spread);
+        logf(KEROSENE_LOG_INFO, "faction %d spawned %d at anchor %.0f m (spread %.1f m), cover %s", fac, n,
+             anchorDist, spread, coverActive() ? "on" : "off");
     }
 }
 
@@ -828,8 +887,8 @@ void startJob(void* user) {
                 ctx->k = 0;
                 continue;
             }
-            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], 3.f, perPedRadius(), epoch,
-                                        batch);
+            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], 3.f, perPedRadius(),
+                                        ctx->anchors, epoch, batch);
             ++ctx->k;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -842,7 +901,7 @@ void startJob(void* user) {
             }
         } else if (ctx->animalsDone < ctx->animals) {
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
-                                        ctx->minRadius, ctx->maxRadius, epoch, batch);
+                                        ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, batch);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -892,7 +951,7 @@ void waveJob(void* user) {
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor, 3.f,
-                                    perPedRadius(), epoch, batch);
+                                    perPedRadius(), ctx->anchors, epoch, batch);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -1752,6 +1811,7 @@ void startWar() {
     g_wantedWasZero = g_api->wanted_get(g_api->context) == 0;
 
     g_warActive = true;
+    g_coverHintLogged = false;
     const unsigned epoch = ++g_warEpoch;
     refreshStartLabel();
     char line[160];
@@ -1768,6 +1828,22 @@ void startWar() {
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
          g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
          g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
+    logf(KEROSENE_LOG_INFO, "spawn near cover %s%s", coverActive() ? "on" : "off",
+         kSpawnCoverSupported ? "" : " (needs a newer Kerosene header)");
+    if (coverActive()) {
+        for (int i = 0; i < g_planCount; ++i) {
+            const int enemy = nearestEnemyFaction(i, g_anchor[i], g_anchor);
+            if (enemy >= 0)
+                logf(KEROSENE_LOG_INFO, "spawn near cover on, faction %d facing faction %d anchor (%.0f m)", i,
+                     enemy, dist3(g_anchor[i], g_anchor[enemy]));
+        }
+        if (g_animalCount > 0) {
+            const int enemy = nearestEnemyFaction(kAnimalFaction, g_zoneCentre, g_anchor);
+            if (enemy >= 0)
+                logf(KEROSENE_LOG_INFO, "spawn near cover on, animals facing faction %d anchor", enemy);
+        }
+        noteCoverStyleHint();
+    }
     for (int i = 0; i < g_planCount; ++i) {
         char models[320];
         models[0] = 0;
@@ -1868,14 +1944,16 @@ void stopWar(const char* reason) {
              duration, deaths);
     if (firstDeath >= 0.0)
         logf(KEROSENE_LOG_INFO,
-             "summary: first death %.1f s, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d",
+             "summary: first death %.1f s, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d, "
+             "near cover: %s",
              firstDeath, pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
-             deathsPer[kAnimalFaction]);
+             deathsPer[kAnimalFaction], coverActive() ? "on" : "off");
     else
         logf(KEROSENE_LOG_INFO,
-             "summary: no deaths, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d",
+             "summary: no deaths, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d, "
+             "near cover: %s",
              pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
-             deathsPer[kAnimalFaction]);
+             deathsPer[kAnimalFaction], coverActive() ? "on" : "off");
     logf(KEROSENE_LOG_INFO, "results: ped_accuracy %d ok/%d failed, blip_colour %d ok/%d failed, wanted_clear %d",
          g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
@@ -2255,6 +2333,10 @@ void KEROSENE_CALL carInfoText(void*, char* out, uint32_t capacity) {
     std::snprintf(out, capacity, "%s", "Needs Kerosene with vehicle World API");
 }
 
+void KEROSENE_CALL coverInfoText(void*, char* out, uint32_t capacity) {
+    std::snprintf(out, capacity, "%s", "Needs newer Kerosene");
+}
+
 void KEROSENE_CALL capText(void*, char* out, uint32_t capacity) {
     const int limit = worldPedLimit();
     const int eff = g_warActive && g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, limit);
@@ -2312,6 +2394,11 @@ void KEROSENE_CALL onAnimals(void*, int32_t value) { g_includeAnimals = value ? 
 void KEROSENE_CALL onCombatStyle(void*, int32_t value) {
     g_combatStyle = clampInt(value, 0, 2);
     g_styleDirty = true;
+    if (g_warActive) noteCoverStyleHint();
+}
+void KEROSENE_CALL onSpawnCover(void*, int32_t value) {
+    g_spawnCover = value ? 1 : 0;
+    if (g_warActive) noteCoverStyleHint();
 }
 void KEROSENE_CALL onWaves(void*, int32_t value) { g_waves = value ? 1 : 0; }
 void KEROSENE_CALL onWaveInterval(void*, int32_t value) { g_waveInterval = clampInt(value, 20, 120); }
@@ -2399,6 +2486,13 @@ void buildMenus() {
                                    "Add a hostile animal pack to the war.", g_includeAnimals, onAnimals, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Combat style", "How spawned peds fight.",
                                  kCombatOptions, 3, g_combatStyle, onCombatStyle, nullptr));
+        if (kSpawnCoverSupported)
+            saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Spawn near cover",
+                                       "Prefer spawn spots shielded from the nearest enemy; may be slightly slower.",
+                                       g_spawnCover, onSpawnCover, nullptr));
+        else
+            g_api->add_info(ctx, g_factionsMenu, "Spawn near cover",
+                            "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
     }
 
     if (g_reinfMenu) {
@@ -2559,7 +2653,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.2.1");
+    std::snprintf(out->version, sizeof out->version, "0.2.2");
     return KEROSENE_OK;
 }
 
