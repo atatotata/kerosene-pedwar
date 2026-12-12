@@ -10,28 +10,48 @@ and safety caps are all menu settings and are saved between sessions.
 
 ## Requirements
 
-- Kerosene with the **World API** (addon API 1.2), e.g. branch `local/worldapi`.
-- On a Kerosene without the World API the addon still loads, but its page shows only
-  `Needs Kerosene with World API (addon API 1.2)`.
+- Kerosene with the **World API** (addon API 1.2). Today that is a **custom Kerosene
+  build**; the change is not in an upstream release yet (upstream PR pending).
+- On a Kerosene without the World API the addon still loads, but its page shows only the
+  `Needs Kerosene with World API (addon API 1.2)` row.
 
 The addon declares addon ABI **1.1** so release Kerosene 0.10.2 does not reject it for a higher minor; the
 World API fields are detected with `KEROSENE_API_HAS`. The Kerosene loader only rejects a major mismatch.
 
-## Build
+## Build and install
 
 ```
 build.bat
 ```
 
 The script finds `cl.exe` with vswhere (or uses an x64 Native Tools prompt) and compiles `src\pedwar.cpp`
-into `PedWar.asi`. It includes the World API headers through a variable:
+into `PedWar.asi`. It needs no ViceHook SDK or import library: the addon talks only to the addon API table.
+
+To install, drop `PedWar.asi` into `mods\` next to `Kerosene.asi`. There is no installer.
+
+## Header vendoring
+
+The Kerosene addon header is vendored at `include\kerosene_addon.h`, so the build never needs a trainer
+checkout. `build.bat` uses it by default (`%~dp0include`). To build against a different checkout, set
+`KEROSENE_INCLUDE` to a folder that holds `kerosene_addon.h`, for example:
 
 ```
-set "KEROSENE_INCLUDE=C:\TMP\opencode\kerosene-worldapi\include"
+set "KEROSENE_INCLUDE=C:\src\kerosene\include"
 ```
 
-No ViceHook SDK or import library is needed: the addon talks only to the addon API table. There is no
-installer; copy `PedWar.asi` next to `Kerosene.asi` only when you mean to run it.
+`include\VENDORED.md` records the source repo, branch, commit, ABI and date. Refresh the header when
+upstream changes:
+
+```
+tools\vendor-header.ps1 -From C:\src\kerosene\include
+```
+
+That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
+checkout when possible).
+
+To build and package a release, run `tools\package.ps1`. It builds and writes
+`dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md` and `LICENSE`.
+
 
 ## Menu
 

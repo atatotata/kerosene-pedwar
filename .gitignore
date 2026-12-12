@@ -7,4 +7,5 @@
 *.ilk
 *.log
 builds/
+dist/
 .vs/

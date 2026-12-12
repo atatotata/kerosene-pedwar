@@ -17,8 +17,9 @@ call "%VCVARS%" >nul
 where cl >nul 2>&1 || (echo cl.exe is still not available. & goto fail)
 :have_cl
 
-rem The World API branch's headers. The addon declares ABI 1.x and feature-detects the World API.
-if "%KEROSENE_INCLUDE%"=="" set "KEROSENE_INCLUDE=C:\TMP\opencode\kerosene-worldapi\include"
+rem The World API headers vendored in include\. The addon declares ABI 1.x and feature-detects the World API.
+rem Set KEROSENE_INCLUDE to build against a trainer checkout instead.
+if "%KEROSENE_INCLUDE%"=="" set "KEROSENE_INCLUDE=%~dp0include"
 if not exist "%KEROSENE_INCLUDE%\kerosene_addon.h" (echo Can't find %KEROSENE_INCLUDE%\kerosene_addon.h & goto fail)
 
 cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /LD /utf-8 /D_CRT_SECURE_NO_WARNINGS /I"%KEROSENE_INCLUDE%" src\pedwar.cpp /Fe:PedWar.asi /link /NOLOGO
