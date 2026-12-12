@@ -65,11 +65,13 @@ Addons > Ped War
   Safety >
     Clean up now                       despawn everything this addon owns
     Max total peds                     safety cap (default 40, World API cap 48)
+    World ped cap                      info row: effective cap after Kerosene's world-ped limit
 ```
 
 ## How it fights
 
-- All spawning happens on Kerosene's worker fiber through `post_job`; the tick never waits.
+- All spawning happens on Kerosene's worker fiber through `post_job`; the tick never waits. Each job spawns at
+  most 3 fighters and posts itself again for the rest, so no single job deploys a whole war.
 - Spawns use `spawn_ped_placed` with `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT` in a 0.4-0.8 x zone radius
   ring around the player (zone up to 300 m). Faction anchors are spread around the same ring (used to rally
   when no enemy is left).
@@ -85,12 +87,36 @@ Addons > Ped War
 - Stalemate push: if 10 s pass without a death and total HP barely moves, every other fighter of each side
   is sent toward the enemy centroid.
 - End conditions stop the war and despawn every owned ped; so do Stop War, Clean up now, Effects Off and
-  addon shutdown. `Keep wanted down` calls `wanted_clear` at most once a second, only when the player had a
-  zero wanted level when the war began.
+  addon shutdown. Every one of those paths reports the same `pedwar: cleanup removed P peds, B blips,
+  S sides reset` line. `Keep wanted down` calls `wanted_clear` at most once a second, only when the player had
+  a zero wanted level when the war began.
 - Faction blips use distinct game colours through `blip_colour` (red, green, blue, yellow, purple) when the
   call is present; otherwise they fall back to distinct blip sprites.
 - Without `player_side_relation`, player role is driven by target selection as a fallback: Watching excludes
   the player, Join faction A keeps faction A off the player, Target makes everyone hunt the player.
+
+## World-ped cap
+
+Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
+compiled constant is treated as the live limit. At war start Ped War picks `effective cap = min(Max total,
+48)` and clamps the initial deployment and every reinforcement wave to it; the dead still hold a slot until
+despawned, so the cap counts owned peds, not just alive ones. When a setting exceeds the cap it logs
+`pedwar: capped by Kerosene limit 48`. The effective cap is shown on **Safety > World ped cap**. If a spawn
+still returns `KEROSENE_LIMIT`, that wave stops, a single warning is logged, and it is not retried.
+
+## Logging
+
+Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook.log` can be filtered:
+
+- War start: settings (intensity, factions, formation, style, role, radius, mode, end condition, duration,
+  waves, max alive, max total, cap) and the gang/model names chosen for each faction.
+- Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
+  World API has no ped current-target getter (so player-targeting cannot be measured directly).
+- Every 5 s: alive/dead per faction, total spawned, pushes, waves and the player's wanted level.
+- War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves, plus
+  `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
+- Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with
+  peds, blips and sides reset.
 
 ## Known limits / World API gaps
 
@@ -101,4 +127,7 @@ Addons > Ped War
 - **Catalogue API:** there is no ped-catalogue API, so faction model names are embedded and hashed in the
   addon with the game's 64-bit MurmurHash3 model-key algorithm.
 - Safety cap is enforced at spawn time; lowering it during a running war does not despawn existing fighters.
+- **Ped current target:** the World API exposes `ped_info` flags (including `IN_COMBAT`) but no current-target
+  handle, so whether a spawned ped is targeting the player cannot be read; the addon logs that limitation once
+  per war instead of guessing.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.

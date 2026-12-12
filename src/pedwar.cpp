@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -17,6 +18,7 @@ namespace {
 constexpr int kMaxFactions = 4;
 constexpr int kAnimalFaction = 4;
 constexpr int kSideCount = 5;
+constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
 constexpr float kPi = 3.14159265358979f;
 
 // ---- settings (saved by Kerosene) ---------------------------------------------------------------
@@ -150,6 +152,21 @@ int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
 int g_waveIndex = 0;
 bool g_wantedWasZero = false;
+
+// Telemetry and bookkeeping (0.1.2).
+int g_deathsByFaction[kSideCount] = {};
+double g_firstDeathTime = -1.0;
+int g_spawnedTotal = 0;
+int g_pushes = 0;
+int g_wavesSent = 0;
+int g_wantedClears = 0;
+double g_telemetryTimer = 0.0;
+int g_accuracyOk = 0, g_accuracyFailed = 0;
+int g_blipColourOk = 0, g_blipColourFailed = 0;
+int g_playerRelationCode[kSideCount] = {KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, KEROSENE_OK};
+std::atomic<bool> g_spawnLimitHit{false};
+int g_effectiveCap = 0;       // min(Max total, Kerosene world-ped limit) chosen at war start
+int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
 
 void refreshStartLabel();
 void stopWar(const char* reason);
@@ -296,9 +313,42 @@ void saveItem(KeroItem item) {
 void note(const char* text) {
     if (g_api && g_live) g_api->notify(g_api->context, text);
 }
+// Every diagnostic line from this addon is tagged "pedwar:" so it can be grepped in ViceHook.log.
 void logLine(int level, const char* text) {
-    if (g_api) g_api->log(g_api->context, level, text);
+    if (!g_api) return;
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "pedwar: %s", text);
+    g_api->log(g_api->context, level, buf);
 }
+void logf(int level, const char* fmt, ...) {
+    if (!g_api) return;
+    char body[448];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(body, sizeof body, fmt, ap);
+    va_end(ap);
+    logLine(level, body);
+}
+
+// Kerosene enforces a per-addon cap of KEROSENE_MAX_WORLD_PEDS owned peds. The World API has no getter for the
+// live value, so the compiled constant from kerosene_addon.h is authoritative: it is the value the server checks.
+int worldPedLimit() { return int(KEROSENE_MAX_WORLD_PEDS); }
+int ownedPedCount() {
+    int n = int(g_fighters.size());  // includes the dead, which still hold a world slot until despawned
+    std::lock_guard<std::mutex> lock(g_pendingMutex);
+    n += int(g_pending.size());
+    return n;
+}
+const char* intensityName() {
+    return g_intensity == 0 ? "Skirmish" : (g_intensity == 1 ? "Brawl" : "Warzone");
+}
+const char* formationName() {
+    return g_formation == 0 ? "Gangs" : (g_formation == 1 ? "Gangs vs Police" : "Random");
+}
+const char* styleName() { return g_combatStyle == 1 ? "Stand" : (g_combatStyle == 2 ? "Cover" : "Assault"); }
+const char* roleName() { return g_role == 1 ? "Join faction A" : (g_role == 2 ? "Target" : "Watching"); }
+const char* modeName() { return g_zoneMode == 1 ? "Follow player" : "Fixed at start"; }
+const char* endName() { return g_endCondition == 1 ? "Last standing" : (g_endCondition == 2 ? "Endless" : "Timer"); }
 
 int factionAlive(int faction) {
     int n = 0;
@@ -391,7 +441,7 @@ void makeSides() {
         g_sides[i] = g_api->side_create(g_api->context, name);
         if (!g_sides[i]) {
             all = false;
-            logLine(KEROSENE_LOG_WARNING, "Ped War: could not create a relationship side.");
+            logLine(KEROSENE_LOG_WARNING, "could not create a relationship side.");
         }
     }
     g_sidesMade = all;
@@ -418,6 +468,7 @@ void applyRelations() {
 void applyPlayerRelations() {
     if (!hasPlayerRelation()) return;
     for (int i = 0; i < kSideCount; ++i) {
+        g_playerRelationCode[i] = KEROSENE_NOT_ACTIVE;  // no side to apply
         if (!g_sides[i]) continue;
         int level = KEROSENE_REL_NEUTRAL;
         if (g_role == 0) {
@@ -427,20 +478,27 @@ void applyPlayerRelations() {
         } else {
             level = (i == 0) ? KEROSENE_REL_RESPECT : KEROSENE_REL_HATE;  // Join faction A
         }
-        g_api->player_side_relation(g_api->context, g_sides[i], level);
+        g_playerRelationCode[i] = g_api->player_side_relation(g_api->context, g_sides[i], level);
     }
 }
 
-void resetPlayerRelations() {
-    if (!hasPlayerRelation()) return;
+int resetPlayerRelations() {
+    if (!hasPlayerRelation()) return 0;
+    int n = 0;
     for (int i = 0; i < kSideCount; ++i)
-        if (g_sides[i]) g_api->player_side_relation(g_api->context, g_sides[i], KEROSENE_REL_NEUTRAL);
+        if (g_sides[i]) {
+            g_api->player_side_relation(g_api->context, g_sides[i], KEROSENE_REL_NEUTRAL);
+            ++n;
+        }
+    return n;
 }
 
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
-bool spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& centre, float minRadius,
-              float maxRadius, std::vector<Fighter>& out) {
-    if (!g_live || !plan.models || plan.modelCount <= 0) return false;
+// Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
+// which callers must treat as "stop this wave", not "retry".
+int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& centre, float minRadius,
+                 float maxRadius, std::vector<Fighter>& out) {
+    if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const char* name = plan.models[modelIndex % plan.modelCount];
     KeroSpawnQuery q{};
     q.size = sizeof q;
@@ -452,7 +510,7 @@ bool spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVe
     q.enemy = KEROSENE_HANDLE_NONE;
     KeroHandle h = KEROSENE_HANDLE_NONE;
     const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
-    if (rc != KEROSENE_OK || !handleValid(h)) return false;
+    if (rc != KEROSENE_OK || !handleValid(h)) return rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
     if (plan.type != FT_ANIMAL) g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout
     Fighter f{};
     f.h = h;
@@ -464,7 +522,7 @@ bool spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVe
     f.hp = 100.f;
     f.pos = q.centre;
     out.push_back(f);
-    return true;
+    return KEROSENE_OK;
 }
 
 void despawnBatch(const std::vector<Fighter>& batch) {
@@ -486,13 +544,24 @@ void commitBatch(std::vector<Fighter>& batch, unsigned epoch) {
     batch.clear();
 }
 
-// Jobs own a snapshot of the plan, so a stop/start while a spawn is in flight can never mix two wars.
+void noteSpawnLimit() {
+    if (g_spawnLimitHit.exchange(true)) return;
+    logf(KEROSENE_LOG_WARNING, "spawn hit Kerosene's world-ped limit %d; stopping this wave, not retrying",
+         worldPedLimit());
+}
+
+// Jobs own a snapshot of the plan, so a stop/start while a spawn is in flight can never mix two wars. A job spawns
+// at most kSpawnBatch peds and posts itself again for the rest, so no single job takes the whole deployment.
 struct StartCtx {
     unsigned epoch;
     int planCount;
     FactionPlan plans[kMaxFactions];
     FactionPlan animalPlan;
     int animals;
+    int fi = 0;           // faction cursor
+    int k = 0;            // index inside the current faction
+    int animalsDone = 0;
+    int made = 0;         // fighters this deployment has spawned in total
     KeroVec3 centre;
     float minRadius;
     float maxRadius;
@@ -504,21 +573,62 @@ void startJob(void* user) {
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
-    for (int i = 0; i < ctx->planCount && !stale(); ++i) {
-        for (int k = 0; k < ctx->plans[i].count && !stale(); ++k)
-            spawnOne(ctx->plans[i], k, i, ctx->centre, ctx->minRadius, ctx->maxRadius, batch);
+    bool stopped = false;
+    int inBatch = 0;
+    while (inBatch < kSpawnBatch && !stopped && !stale()) {
+        if (ctx->fi < ctx->planCount) {
+            FactionPlan& p = ctx->plans[ctx->fi];
+            if (ctx->k >= p.count) {
+                ++ctx->fi;
+                ctx->k = 0;
+                continue;
+            }
+            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->centre, ctx->minRadius, ctx->maxRadius, batch);
+            ++ctx->k;
+            if (rc == KEROSENE_LIMIT) {
+                noteSpawnLimit();
+                stopped = true;
+                break;
+            }
+            if (rc == KEROSENE_OK) {
+                ++inBatch;
+                ++ctx->made;
+            }
+        } else if (ctx->animalsDone < ctx->animals) {
+            const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
+                                        ctx->minRadius, ctx->maxRadius, batch);
+            ++ctx->animalsDone;
+            if (rc == KEROSENE_LIMIT) {
+                noteSpawnLimit();
+                stopped = true;
+                break;
+            }
+            if (rc == KEROSENE_OK) {
+                ++inBatch;
+                ++ctx->made;
+            }
+        } else {
+            break;
+        }
     }
-    for (int k = 0; k < ctx->animals && !stale(); ++k)
-        spawnOne(ctx->animalPlan, k, kAnimalFaction, ctx->centre, ctx->minRadius, ctx->maxRadius, batch);
-    if (batch.empty() && !stale()) g_spawnFailed = true;
+    const bool more = ctx->fi < ctx->planCount || ctx->animalsDone < ctx->animals;
     commitBatch(batch, epoch);
-    delete ctx;
+    if (stale() || stopped || !more) {
+        if (!stale() && !stopped && ctx->made == 0) g_spawnFailed = true;
+        delete ctx;
+        return;
+    }
+    if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
+        if (ctx->made == 0 && !g_spawnLimitHit.load()) g_spawnFailed = true;
+        delete ctx;
+    }
 }
 
 struct WaveCtx {
     int faction;
     int count;
     int modelOffset;
+    int done = 0;
     FactionPlan plan;
     KeroVec3 centre;
     float minRadius;
@@ -531,11 +641,27 @@ void waveJob(void* user) {
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
     std::vector<Fighter> batch;
-    for (int k = 0; k < ctx->count && !g_cancelSpawn && epoch == g_warEpoch.load(); ++k)
-        spawnOne(ctx->plan, ctx->modelOffset + k, ctx->faction, ctx->centre, ctx->minRadius, ctx->maxRadius,
-                 batch);
+    bool stopped = false;
+    int inBatch = 0;
+    while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
+           epoch == g_warEpoch.load()) {
+        const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->centre,
+                                    ctx->minRadius, ctx->maxRadius, batch);
+        ++ctx->done;
+        if (rc == KEROSENE_LIMIT) {
+            noteSpawnLimit();
+            stopped = true;
+            break;
+        }
+        if (rc == KEROSENE_OK) ++inBatch;
+    }
     commitBatch(batch, epoch);
-    delete ctx;
+    const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
+    if (stopped || stale || ctx->done >= ctx->count) {
+        delete ctx;
+        return;
+    }
+    if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) delete ctx;
 }
 
 struct CleanupCtx {
@@ -584,7 +710,10 @@ void attachBlip(Fighter& f) {
     const int32_t b = g_api->blip_attach(g_api->context, f.h, blipSprite(f.faction), blipColour(f.faction));
     if (b > 0) {
         f.blip = b;
-        if (hasBlipColour()) g_api->blip_colour(g_api->context, b, blipColourId(f.faction));
+        if (hasBlipColour()) {
+            if (g_api->blip_colour(g_api->context, b, blipColourId(f.faction)) == KEROSENE_OK) ++g_blipColourOk;
+            else ++g_blipColourFailed;
+        }
     }
 }
 void removeBlip(Fighter& f) {
@@ -597,8 +726,12 @@ void configureFighter(Fighter& f) {
     if (f.configured || !g_api) return;
     if (g_sides[f.faction]) g_api->ped_set_side(g_api->context, f.h, g_sides[f.faction]);
     if (!f.animal) g_api->ped_combat_style(g_api->context, f.h, combatPreset());
-    if (!f.animal && hasPedAccuracy() && f.accuracy >= 0)
-        g_api->ped_accuracy(g_api->context, f.h, clampInt(f.accuracy, 0, 100));
+    if (!f.animal && hasPedAccuracy() && f.accuracy >= 0) {
+        if (g_api->ped_accuracy(g_api->context, f.h, clampInt(f.accuracy, 0, 100)) == KEROSENE_OK)
+            ++g_accuracyOk;
+        else
+            ++g_accuracyFailed;
+    }
     f.configured = true;
     if (f.alive) attachBlip(f);
 }
@@ -614,6 +747,7 @@ void drainPending() {
         despawnBatch(arrived);
         return;
     }
+    g_spawnedTotal += int(arrived.size());
     for (Fighter& f : arrived) {
         configureFighter(f);
         g_fighters.push_back(f);
@@ -622,6 +756,8 @@ void drainPending() {
 
 void startWar() {
     if (!g_world) return;
+    // A start while one runs is a restart: tear the old war (and its in-flight spawns) down first.
+    if (g_warActive || ownedPedCount() > 0) stopWar("War restarted.");
     if (!g_sidesMade) makeSides();
     bool sidesOk = true;
     for (int i = 0; i < kSideCount; ++i)
@@ -646,13 +782,19 @@ void startWar() {
     int animals = 0;
     if (g_includeAnimals)
         animals = animalBase + (perBase >= 8 ? 1 : 0) + (perBase >= 12 ? 1 : 0);
-    const int cap = std::min(g_maxTotal, int(KEROSENE_MAX_WORLD_PEDS));
+    const int limit = worldPedLimit();
+    const int cap = std::min(g_maxTotal, limit);
+    g_effectiveCap = cap;
+    g_effectiveMaxAlive = std::min(g_maxAliveWave, cap);
     int per = perBase;
     if (per * g_planCount + animals > cap)
         per = std::max(1, (cap - animals) / std::max(1, g_planCount));
     g_perFaction = per;
     g_animalCount = std::min(animals, std::max(0, cap - per * g_planCount));
     for (int i = 0; i < g_planCount; ++i) g_plans[i].count = g_perFaction;
+    if (g_maxTotal > limit || g_maxAliveWave > limit || perBase * g_planCount + animals > cap)
+        logf(KEROSENE_LOG_INFO, "capped by Kerosene limit %d: max total %d, max alive %d, deploy %d",
+             limit, g_maxTotal, g_maxAliveWave, perBase * g_planCount + animals);
 
     g_zoneCentre = player;
     g_spawnCentre = player;
@@ -681,6 +823,18 @@ void startWar() {
     g_spawnFailed = false;
     g_cancelSpawn = false;
 
+    // Fresh telemetry for this war.
+    for (int i = 0; i < kSideCount; ++i) g_deathsByFaction[i] = 0;
+    g_firstDeathTime = -1.0;
+    g_spawnedTotal = 0;
+    g_pushes = 0;
+    g_wavesSent = 0;
+    g_wantedClears = 0;
+    g_telemetryTimer = 0.0;
+    g_accuracyOk = g_accuracyFailed = 0;
+    g_blipColourOk = g_blipColourFailed = 0;
+    g_spawnLimitHit = false;
+
     const float step = 2.f * kPi / float(std::max(1, g_planCount));
     for (int i = 0; i < g_planCount; ++i) {
         const float a = step * float(i) + 0.37f * float(g_warSerial);
@@ -692,6 +846,14 @@ void startWar() {
     applyRelations();
     applyPlayerRelations();
 
+    // Once per war: the relation result codes, and the fact that ped current target cannot be read.
+    if (hasPlayerRelation())
+        logf(KEROSENE_LOG_INFO, "player_side_relation codes: %d %d %d %d %d", g_playerRelationCode[0],
+             g_playerRelationCode[1], g_playerRelationCode[2], g_playerRelationCode[3], g_playerRelationCode[4]);
+    else
+        logf(KEROSENE_LOG_INFO, "player_side_relation not available in this Kerosene");
+    logf(KEROSENE_LOG_INFO, "ped current target: the World API has no target getter, so this cannot be checked");
+
     // Recorded every war: the toggle may be switched on later, and the rule is "it was 0 when the war began".
     g_wantedWasZero = g_api->wanted_get(g_api->context) == 0;
 
@@ -702,6 +864,23 @@ void startWar() {
     std::snprintf(line, sizeof line, "Ped War: deploying %d x %d fighters%s.", g_planCount, g_perFaction,
                   g_animalCount > 0 ? " (with animals)" : "");
     note(line);
+
+    logf(KEROSENE_LOG_INFO,
+         "settings: intensity %s, factions %d, formation %s, style %s, role %s, radius %d m, mode %s, end %s, "
+         "duration %d s, waves %s (%d s, %d per wave, max alive %d), max total %d, cap %d",
+         intensityName(), g_planCount, formationName(), styleName(), roleName(), g_radius, modeName(), endName(),
+         g_duration, g_waves ? "on" : "off", g_waveInterval, g_waveSize, g_effectiveMaxAlive, g_maxTotal,
+         g_effectiveCap);
+    for (int i = 0; i < g_planCount; ++i) {
+        char models[320];
+        models[0] = 0;
+        for (int k = 0; k < g_plans[i].modelCount; ++k) {
+            if (k) std::strncat(models, ", ", sizeof models - std::strlen(models) - 1);
+            std::strncat(models, g_plans[i].models[k], sizeof models - std::strlen(models) - 1);
+        }
+        logf(KEROSENE_LOG_INFO, "faction %d: %s, %d peds, models %s", i, g_plans[i].label, g_plans[i].count, models);
+    }
+    if (g_animalCount > 0) logf(KEROSENE_LOG_INFO, "animals: %d peds, models %s", g_animalCount, kAnimalModels[0]);
     StartCtx* ctx = new StartCtx;
     ctx->epoch = epoch;
     ctx->planCount = g_planCount;
@@ -721,17 +900,47 @@ void startWar() {
 }
 
 void stopWar(const char* reason) {
-    if (!g_warActive && g_fighters.empty()) {
+    if (!g_warActive && ownedPedCount() == 0) {
+        // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
+        logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 blips, 0 sides reset");
         if (reason) note(reason);
         return;
     }
+
+    // Capture the result before anything is despawned.
+    int alivePer[kSideCount] = {};
+    for (int i = 0; i < kSideCount; ++i) alivePer[i] = factionAlive(i);
+    int winner = -1, best = 0;
+    bool tie = false;
+    for (int i = 0; i < g_planCount; ++i) {
+        if (alivePer[i] > best) {
+            best = alivePer[i];
+            winner = i;
+            tie = false;
+        } else if (alivePer[i] == best && alivePer[i] > 0) {
+            tie = true;
+        }
+    }
+    const double duration = g_elapsed;
+    const int deaths = g_deaths;
+    int deathsPer[kSideCount];
+    for (int i = 0; i < kSideCount; ++i) deathsPer[i] = g_deathsByFaction[i];
+    const double firstDeath = g_firstDeathTime;
+    const int pushes = g_pushes;
+    const int wavesSent = g_wavesSent;
+    const int spawned = g_spawnedTotal;
+
     g_warActive = false;
     g_cancelSpawn = true;
     ++g_warEpoch;
-    resetPlayerRelations();
+    const int sidesReset = resetPlayerRelations();
     refreshStartLabel();
 
-    for (Fighter& f : g_fighters) removeBlip(f);
+    int blips = 0;
+    for (Fighter& f : g_fighters) {
+        if (f.blip > 0) ++blips;
+        removeBlip(f);
+    }
 
     std::vector<Fighter> doomed;
     doomed.swap(g_fighters);
@@ -740,7 +949,30 @@ void stopWar(const char* reason) {
         for (Fighter& f : g_pending) doomed.push_back(f);
         g_pending.clear();
     }
+    int peds = 0;
+    for (const Fighter& f : doomed)
+        if (handleValid(f.h)) ++peds;
     cleanupNow(doomed);
+    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sidesReset);
+
+    if (winner >= 0 && !tie)
+        logf(KEROSENE_LOG_INFO, "war ended (%s): winner faction %d (%s), duration %.0f s, deaths %d", reason,
+             winner, g_plans[winner].label, duration, deaths);
+    else
+        logf(KEROSENE_LOG_INFO, "war ended (%s): winner none (no clear leader), duration %.0f s, deaths %d", reason,
+             duration, deaths);
+    if (firstDeath >= 0.0)
+        logf(KEROSENE_LOG_INFO,
+             "summary: first death %.1f s, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d",
+             firstDeath, pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
+             deathsPer[kAnimalFaction]);
+    else
+        logf(KEROSENE_LOG_INFO,
+             "summary: no deaths, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d",
+             pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
+             deathsPer[kAnimalFaction]);
+    logf(KEROSENE_LOG_INFO, "results: ped_accuracy %d ok/%d failed, blip_colour %d ok/%d failed, wanted_clear %d",
+         g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
     if (reason) note(reason);
 }
 
@@ -832,6 +1064,12 @@ void animalPass() {
     }
 }
 
+void recordDeath(int faction) {
+    ++g_deaths;
+    if (faction >= 0 && faction < kSideCount) ++g_deathsByFaction[faction];
+    if (g_firstDeathTime < 0.0) g_firstDeathTime = g_elapsed;
+}
+
 void pollFighters() {
     for (Fighter& f : g_fighters) {
         KeroPedInfoV1 info{};
@@ -840,7 +1078,7 @@ void pollFighters() {
         if (rc == KEROSENE_BAD_HANDLE) {
             if (f.alive) {
                 f.alive = false;
-                ++g_deaths;
+                recordDeath(f.faction);
                 removeBlip(f);
             }
             continue;
@@ -850,7 +1088,7 @@ void pollFighters() {
         f.hp = float(info.health);
         if (f.alive && !info.alive) {
             f.alive = false;
-            ++g_deaths;
+            recordDeath(f.faction);
             removeBlip(f);
         }
     }
@@ -886,17 +1124,20 @@ void pushFaction(int faction) {
 void stalematePush() {
     for (int faction = 0; faction < g_planCount; ++faction) pushFaction(faction);
     if (g_animalCount > 0) pushFaction(kAnimalFaction);
+    ++g_pushes;
 }
 
 void updateWaves(double dt) {
     if (!g_waves) return;
+    if (g_spawnLimitHit.load()) return;  // the cap was hit: do not keep retrying in a loop
     g_waveTimer += dt;
     if (g_waveTimer < double(g_waveInterval)) return;
     g_waveTimer = 0.0;
 
     const int alive = totalAlive();
-    const int roomWave = g_maxAliveWave - alive;
-    const int roomTotal = std::min(g_maxTotal, int(KEROSENE_MAX_WORLD_PEDS)) - alive;
+    const int owned = ownedPedCount();  // the dead still hold a world-ped slot until despawned
+    const int roomWave = g_effectiveMaxAlive - alive;
+    const int roomTotal = g_effectiveCap - owned;
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
     if (count <= 0) return;
 
@@ -925,7 +1166,9 @@ void updateWaves(double dt) {
     g_waveIndex += count;
     if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) {
         delete ctx;
-        logLine(KEROSENE_LOG_WARNING, "Ped War: reinforcement job not queued.");
+        logLine(KEROSENE_LOG_WARNING, "reinforcement job not queued.");
+    } else {
+        ++g_wavesSent;
     }
 }
 
@@ -974,6 +1217,24 @@ void tickWar(double dt) {
     if (g_keepWanted && g_wantedWasZero && g_wantedTimer >= 1.0) {
         g_wantedTimer = 0.0;
         g_api->wanted_clear(g_api->context);
+        ++g_wantedClears;
+    }
+
+    g_telemetryTimer += dt;
+    if (g_telemetryTimer >= 5.0) {
+        g_telemetryTimer = 0.0;
+        char per[kMaxFactions + 1][32];
+        char perText[160];
+        perText[0] = 0;
+        for (int i = 0; i < g_planCount; ++i) {
+            std::snprintf(per[i], sizeof per[i], "f%d %d/%d", i, factionAlive(i), g_deathsByFaction[i]);
+            if (i) std::strncat(perText, ", ", sizeof perText - std::strlen(perText) - 1);
+            std::strncat(perText, per[i], sizeof perText - std::strlen(perText) - 1);
+        }
+        const int wanted = g_api->wanted_get(g_api->context);
+        logf(KEROSENE_LOG_INFO,
+             "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, wanted %d",
+             g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, wanted);
     }
 
     updateWaves(dt);
@@ -1026,6 +1287,12 @@ void KEROSENE_CALL carInfoText(void*, char* out, uint32_t capacity) {
     std::snprintf(out, capacity, "%s", "Reinforcements by car: coming later");
 }
 
+void KEROSENE_CALL capText(void*, char* out, uint32_t capacity) {
+    const int limit = worldPedLimit();
+    const int eff = g_warActive && g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, limit);
+    std::snprintf(out, capacity, "%d peds (Kerosene limit %d)", eff, limit);
+}
+
 // ---- menu callbacks -----------------------------------------------------------------------------
 void KEROSENE_CALL onStartStop(void*) {
     if (!g_world) return;
@@ -1037,16 +1304,29 @@ void KEROSENE_CALL onStartStop(void*) {
 }
 
 void KEROSENE_CALL onCleanNow(void*) {
-    if (g_warActive) stopWar("War stopped; everything cleaned up.");
-    else {
-        std::vector<Fighter> leftovers;
-        {
-            std::lock_guard<std::mutex> lock(g_pendingMutex);
-            leftovers.swap(g_pending);
-        }
-        cleanupNow(leftovers);
-        note("Ped War: cleanup done.");
+    if (g_warActive) {
+        stopWar("War stopped; everything cleaned up.");
+        return;
     }
+    int blips = 0;
+    for (Fighter& f : g_fighters) {
+        if (f.blip > 0) ++blips;
+        removeBlip(f);
+    }
+    std::vector<Fighter> leftovers;
+    leftovers.swap(g_fighters);
+    {
+        std::lock_guard<std::mutex> lock(g_pendingMutex);
+        for (Fighter& f : g_pending) leftovers.push_back(f);
+        g_pending.clear();
+    }
+    int peds = 0;
+    for (const Fighter& f : leftovers)
+        if (handleValid(f.h)) ++peds;
+    const int sides = resetPlayerRelations();
+    cleanupNow(leftovers);
+    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
+    note("Ped War: cleanup done.");
 }
 
 void KEROSENE_CALL onIntensity(void*, int32_t value) { g_intensity = clampInt(value, 0, 2); }
@@ -1173,6 +1453,8 @@ void buildMenus() {
         saveItem(g_api->add_int(ctx, g_safetyMenu, "Max total peds",
                                 "Safety cap for all owned peds; the World API caps at 48.", g_maxTotal, 8, 48, 4,
                                 "%d", onMaxTotal, nullptr));
+        g_api->add_info(ctx, g_safetyMenu, "World ped cap",
+                        "Effective cap after Kerosene's per-addon world-ped limit.", capText, nullptr);
     }
 }
 
@@ -1211,7 +1493,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         if (!page) return KEROSENE_ERROR;
         api->add_info(ctx, page, "Ped War", "World API required.", missingWorldText, nullptr);
         g_live = true;
-        logLine(KEROSENE_LOG_WARNING, "Ped War: this Kerosene has no World API; showing the requirement row.");
+        logLine(KEROSENE_LOG_WARNING, "this Kerosene has no World API; showing the requirement row.");
         return KEROSENE_OK;
     }
 
@@ -1230,7 +1512,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -1238,14 +1520,24 @@ void addonShutdown() {
     g_live = false;
     g_cancelSpawn = true;
     if (g_api) {
-        resetPlayerRelations();
-        for (Fighter& f : g_fighters) removeBlip(f);
-        despawnBatch(g_fighters);
+        int blips = 0;
+        for (Fighter& f : g_fighters) {
+            if (f.blip > 0) ++blips;
+            removeBlip(f);
+        }
+        std::vector<Fighter> doomed;
+        doomed.swap(g_fighters);
         {
             std::lock_guard<std::mutex> lock(g_pendingMutex);
-            despawnBatch(g_pending);
+            for (Fighter& f : g_pending) doomed.push_back(f);
             g_pending.clear();
         }
+        int peds = 0;
+        for (const Fighter& f : doomed)
+            if (handleValid(f.h)) ++peds;
+        const int sides = resetPlayerRelations();
+        cleanupNow(doomed);
+        logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
     }
     g_fighters.clear();
     g_warActive = false;
@@ -1268,7 +1560,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.1.1");
+    std::snprintf(out->version, sizeof out->version, "0.1.2");
     return KEROSENE_OK;
 }
 
