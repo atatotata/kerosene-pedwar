@@ -90,11 +90,15 @@ Addons > Ped War
   sector (`360/n` degrees, rotated by a random base each war); its anchor is the zone centre plus the sector
   direction times `clamp(0.5 x radius, 20, 60)` m. Every fighter asks for a point 3-25 m around that anchor, so a
   faction deploys as a group in its own area and the query stays within roughly 85 m of the player even for a
-  200 m zone. Each ped's query centre is pre-jittered by a golden-angle offset of 2-6 m, and the query carries a
-  unique `seed` (war epoch x 1000 + spawn serial), `min_separation` 2.0 and `avoid_player` 8.0 when the Kerosene
-  header provides those fields. `q.size` is always `sizeof q`, so an older Kerosene simply sees the short struct.
-  After every spawn the addon reads the real `ped_info` position and keeps the war's spawn list: a result within
-  1.5 m of an earlier ped logs `pedwar: stacked spawn N` (counted) even if the engine did not separate it.
+  200 m zone. Each ped's query centre is pre-jittered by a golden-angle offset of 3-8 m, and the query carries a
+  unique `seed` from a monotonic query serial that never resets between wars, plus `min_separation` 2.0 and
+  `avoid_player` 8.0 when the Kerosene header provides those fields. `q.size` is always `sizeof q`, so an older
+  Kerosene simply sees the short struct. In Follow mode each deployment batch re-centres its anchors on the current
+  zone, and the batch line reports the real spawn centroid (distance from the zone and offset from the anchor), so
+  a batch can be checked to be centred on its own anchor. After every spawn the addon reads the real `ped_info`
+  position and keeps the war's spawn list: a result within 1.5 m of another *living* ped logs
+  `pedwar: stacked spawn N` (counted) even if the engine did not separate it. A dead ped's old point stops counting,
+  so late waves are not flagged against positions that are already free.
 - **Spawn near cover** (default off, 0.2.2) sets `KEROSENE_SPAWN_PREFER_COVER` and `cover_from` to the anchor of
   the nearest hostile faction. The engine then prefers points whose line of sight from that anchor is blocked by an
   obstacle within about 4 m, falling back to an open spot; the hint never fails a spawn, so it can be slightly
@@ -147,9 +151,12 @@ Addons > Ped War
 
 Car waves (default **off**) send a small crewed car toward the fighting on their own timer, independent of the
 foot waves. A worker job finds a road node around the reinforced faction's sector direction: the spawn centre
-is the zone centre plus the sector direction times `radius + 40`, clamped to 60-150 m from the player, with a
-0-40 m search around it. Each car uses its own placement seed, and chosen nodes are reserved so two cars in a
-wave stay at least 8 m apart. The crew is spawned with `spawn_vehicle_crew` on the node heading.
+is the zone centre plus the sector direction times `clamp(radius, 80, 160)` m, with a 0-40 m search around it, so
+nodes land 40-200 m from the player. If the faction's own sector has no free node the search tries the two
+neighbouring sectors, then wider angles, then any direction, and accepts the first valid node. Only one road
+query runs per game tick across all car jobs, so the spawn budget is never exhausted by a burst. Each car uses
+its own placement seed, and chosen nodes are reserved so two cars in a wave stay at least 8 m apart. The crew is
+spawned with `spawn_vehicle_crew` on the node heading.
 
 Each car has a small state machine:
 
@@ -169,9 +176,10 @@ Each car has a small state machine:
 Cars are limited to `min(Max cars alive, 12)` at once and their crew is budgeted against the same
 `min(Max total, 48)` ped cap as the fighters; a wave that would not fit is skipped and logged. A
 `KEROSENE_LIMIT` stops car waves for the rest of the war (one warning). When **Police cars** is on, the first
-car of each wave is a police car with law crew: it reinforces the war's single police faction when there is one,
-and otherwise joins a dedicated police side that hates every faction. Gang car waves use gang cars only for gang
-factions. With **Faction blips** on, a car gets the same sprite and colour as its faction.
+car of a wave is a police car with law crew only when that wave reinforces a law faction; it reinforces the war's
+single police faction when there is one, and otherwise joins a dedicated police side that hates every faction.
+Gang factions always use gang cars, never police cruisers. With **Faction blips** on, a car gets the same sprite
+and colour as its faction.
 
 ## World-ped cap
 
@@ -193,9 +201,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   waves, max alive, max total, cap, spawn near cover on/off, `pursue on/off (squad|individual, engage N m)`), the
   gang/model names chosen for each faction, each faction's sector angle plus anchor distance, and, with cover on,
   the enemy faction anchor each faction faces (`pedwar: spawn near cover on, faction f facing faction e anchor (d m)`).
-- Spawn batches: `pedwar: faction f spawned k at anchor d m (spread s m), cover on|off`, where spread is the
-  widest distance between that batch's real `ped_info` positions. Any attempt landing within 1.5 m of an earlier
-  ped this war adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
+  Sector angles are normalised to 0-360 before they are logged and used.
+- Spawn batches: `pedwar: faction f spawned k, centroid d m from zone (o m off anchor, spread s m), cover requested|off`,
+  where centroid and spread come from that batch's real `ped_info` positions and cover is only the *request* (the
+  addon cannot see which method the engine used). Any attempt landing within 1.5 m of another living ped this war
+  adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
 - Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent, the player's wanted
@@ -203,7 +213,8 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Once per war: why the first wave had no room (`pedwar: wave skipped: alive a/max m, owned o/cap c`). Each
   stalemate push logs `pedwar: stalemate push #n after s s without deaths`.
 - Cars: `car wave N: k car(s) for faction f`, one line per spawn (`car N (<model>, faction f, crew c) spawned
-  on road node d m from zone`), state transitions, `car N: arrived|gave up after s (re-issues r, best d m)`
+  on road node d m from zone`), the driver gate (`car N: driver ok|none after s`), state transitions, a
+  `car N: arrival d m to goal` line every 5 s while driving, `car N: arrived|gave up after s (re-issues r, best d m)`
   and `car N: unloaded n/c`.
 - War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
   `cars sent/arrived/gave up/unloaded`, `near cover: on|off`, `pursuit orders N, fights started M`, plus

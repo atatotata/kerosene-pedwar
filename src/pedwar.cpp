@@ -156,6 +156,7 @@ struct Fighter {
     bool inVehicle = false;    // read from ped_info each poll
     double lastActivity = 0.0; // last HP drop or nearby death: 8 s idle detection for pursuit (0.2.3)
     bool pursuing = false;     // ordered to close the distance this pursuit tick; stalemate push skips these
+    int spawnPosIndex = -1;    // slot in g_usedSpawnPositions, so a dead ped's old point stops blocking a spawn
 };
 
 std::vector<Fighter> g_fighters;
@@ -176,8 +177,11 @@ float g_spawnMin = 48.f, g_spawnMax = 96.f;
 KeroVec3 g_anchor[kMaxFactions];
 float g_sectorAngle[kMaxFactions] = {};  // radians, one angular sector per faction, rotated per war
 std::vector<KeroVec3> g_usedSpawnPositions;  // real ped positions spawned this war (addon-side separation)
+std::vector<unsigned char> g_usedSpawnAlive;  // parallel: 0 once that ped died, so its old point stops counting
 std::mutex g_spawnPosMutex;
 std::atomic<unsigned> g_spawnSerial{0};
+// Monotonic across wars: every placement query gets a fresh seed/jitter even in the second war's late waves.
+std::atomic<unsigned> g_spawnQuerySerial{0};
 int g_stackedSpawns = 0;
 bool g_styleDirty = false;
 KeroHandle g_player = KEROSENE_HANDLE_NONE;
@@ -292,6 +296,8 @@ struct CarRun {
     float speed = 0.f;
     bool exists = true;
     bool driverOk = true;
+    bool driverLogged = false;    // one driver-gate line per car
+    double arriveLogTimer = 0.0;  // 5 s arrival-distance line while driving
     int blip = 0;
     int emptySeq = 0;
     float spawnDist = 0.f;
@@ -329,6 +335,16 @@ std::atomic<bool> g_carLimitHit{false};
 int g_carSerial = 0, g_carEmptySeq = 0;
 std::vector<KeroVec3> g_carNodeUses;  // car road nodes reserved/used this war (>= 8 m apart)
 std::mutex g_carNodeMutex;
+// One road query per game tick across all car jobs: the search returns its first valid node, so a slow query can no
+// longer eat a whole second of the spawn budget several times over.
+std::atomic<int> g_carRoadBudget{0};
+bool takeCarRoadBudget() {
+    int b = g_carRoadBudget.load();
+    while (b > 0) {
+        if (g_carRoadBudget.compare_exchange_weak(b, b - 1)) return true;
+    }
+    return false;
+}
 int g_carsSent = 0, g_carsArrived = 0, g_carsGaveUp = 0, g_carsUnloaded = 0;
 int g_carWavesSent = 0;
 int g_carStyle[kSideCount] = {};
@@ -811,10 +827,12 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
                  std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const char* name = plan.models[modelIndex % plan.modelCount];
-    const unsigned serial = g_spawnSerial.fetch_add(1);
+    // Fresh across wars and waves: the counter never resets, so war 2's late waves cannot replay war 1's seeds.
+    const unsigned serial = g_spawnQuerySerial.fetch_add(1);
+    (void)epoch;  // seed now comes from the monotonic query serial instead
     // Golden-angle pre-jitter: two peds never send an identical query centre to the placement helper.
     const float jitterAngle = float(serial) * 2.39996323f;
-    const float jitterRadius = 2.f + float((serial * 2654435761u) % 4001u) / 1000.f;  // 2-6 m
+    const float jitterRadius = 3.f + float((serial * 2654435761u) % 5001u) / 1000.f;  // 3-8 m
     KeroSpawnQuery q{};
     q.size = sizeof q;
     q.mode = KEROSENE_SPAWN_FOOT;
@@ -825,7 +843,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
     q.min_radius = minRadius;
     q.max_radius = maxRadius;
     q.enemy = KEROSENE_HANDLE_NONE;
-    setSpawnHints(q, epoch * 1000u + serial);
+    setSpawnHints(q, serial * 2654435761u);
     if (coverActive()) {
         const int enemy = nearestEnemyFaction(faction, anchor, anchors);
         if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
@@ -849,15 +867,18 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
     // Addon-side separation telemetry, independent of any engine-side min_separation support.
     {
         std::lock_guard<std::mutex> lock(g_spawnPosMutex);
-        for (const KeroVec3& used : g_usedSpawnPositions) {
-            if (dist3(f.pos, used) < 1.5f) {
+        for (size_t i = 0; i < g_usedSpawnPositions.size(); ++i) {
+            if (i < g_usedSpawnAlive.size() && !g_usedSpawnAlive[i]) continue;  // that ped is dead: the spot is free
+            if (dist3(f.pos, g_usedSpawnPositions[i]) < 1.5f) {
                 ++g_stackedSpawns;
-                logf(KEROSENE_LOG_WARNING, "stacked spawn %d: faction %d within 1.5 m of an earlier ped",
+                logf(KEROSENE_LOG_WARNING, "stacked spawn %d: faction %d within 1.5 m of a living ped",
                      g_stackedSpawns, faction);
                 break;
             }
         }
         g_usedSpawnPositions.push_back(f.pos);
+        g_usedSpawnAlive.push_back(1);
+        f.spawnPosIndex = int(g_usedSpawnPositions.size()) - 1;
     }
     out.push_back(f);
     return KEROSENE_OK;
@@ -872,11 +893,21 @@ void logSpawnBatch(const std::vector<Fighter>& batch, const KeroVec3& zone, cons
             if (f.faction == fac && n < kSpawnBatch) pos[n++] = f.pos;
         if (n == 0) continue;
         float spread = 0.f;
-        for (int i = 0; i < n; ++i)
+        KeroVec3 centroid{};
+        for (int i = 0; i < n; ++i) {
+            centroid.x += pos[i].x;
+            centroid.y += pos[i].y;
+            centroid.z += pos[i].z;
             for (int j = i + 1; j < n; ++j) spread = std::max(spread, dist3(pos[i], pos[j]));
-        const float anchorDist = fac < kMaxFactions ? dist3(anchors[fac], zone) : 0.f;
-        logf(KEROSENE_LOG_INFO, "faction %d spawned %d at anchor %.0f m (spread %.1f m), cover %s", fac, n,
-             anchorDist, spread, coverActive() ? "on" : "off");
+        }
+        centroid.x /= float(n);
+        centroid.y /= float(n);
+        centroid.z /= float(n);
+        const float zoneDist = dist3(centroid, zone);
+        const float anchorOff = fac < kMaxFactions ? dist3(centroid, anchors[fac]) : 0.f;
+        logf(KEROSENE_LOG_INFO, "faction %d spawned %d, centroid %.0f m from zone (%.0f m off anchor, spread %.1f m), "
+                                 "cover %s",
+             fac, n, zoneDist, anchorOff, spread, coverActive() ? "requested" : "off");
     }
 }
 
@@ -928,6 +959,15 @@ void startJob(void* user) {
     StartCtx* ctx = static_cast<StartCtx*>(user);
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
+    // Follow mode moves the zone with the player: re-centre this batch's anchors on the current zone so the whole
+    // batch still lands around its own anchor instead of a stale deployment snapshot.
+    if (g_zoneMode == 1 && g_warActive && epoch == g_warEpoch.load()) {
+        KeroVec3 here{};
+        if (g_api->player_pos(g_api->context, &here) == KEROSENE_OK) {
+            ctx->centre = here;
+            for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = factionAnchor(i, here);
+        }
+    }
     std::vector<Fighter> batch;
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
     bool stopped = false;
@@ -1174,10 +1214,11 @@ void removeCarBlip(CarRun& c) {
     c.blip = 0;
 }
 
-// A road node around a point in the reinforced faction's sector direction, 60-150 m from the player.
+// A road node around a point in the reinforced faction's sector direction, 40-200 m from the player. The search
+// centre sits well out so even a node at the near edge of the 40 m ring is outside the old 60 m ring.
 bool findCarNode(const KeroVec3& zone, float sectorAngle, float radius, uint32_t seed, KeroVec3* pos,
                  float* heading) {
-    const float dist = clampf(radius + 40.f, 60.f, 150.f);
+    const float dist = clampf(radius, 80.f, 160.f);
     KeroVec3 at{};
     at.x = zone.x + std::cos(sectorAngle) * dist;
     at.y = zone.y + std::sin(sectorAngle) * dist;
@@ -1213,6 +1254,8 @@ struct CarSpawnCtx {
     KeroVec3 centre{};
     KeroVec3 anchor{};
     float sector = 0.f;
+    float sectorStep = 0.f;  // sector width, for trying the two neighbouring sectors
+    int attempt = 0;         // road-query attempt, one per tick
     uint32_t seed = 0;
     float radius = 120.f;
 };
@@ -1233,18 +1276,39 @@ void carSpawnJob(void* user) {
     }
     KeroVec3 pos{};
     float heading = 0.f;
-    bool gotNode = false;
-    for (int attempt = 0; attempt < 5 && !stale(); ++attempt) {
-        if (!findCarNode(ctx->centre, ctx->sector, ctx->radius, ctx->seed + unsigned(attempt) * 7919u, &pos,
-                         &heading))
-            continue;
-        if (reserveCarNode(pos)) {
-            gotNode = true;
-            break;
+    const auto repost = [ctx] {
+        if (g_api->post_job(g_api->context, "Ped War: car wave", carSpawnJob, ctx) != KEROSENE_OK) {
+            g_carJobs.fetch_sub(1);
+            g_carReserve.fetch_sub(ctx->crew);
+            delete ctx;
+        }
+    };
+    // One road query per tick: if another car job used this tick's budget, wait for the next frame.
+    if (!takeCarRoadBudget()) {
+        repost();
+        return;
+    }
+    // Own sector, then the two neighbours (±1), then progressively wider, then any direction.
+    float angle = ctx->sector;
+    if (ctx->attempt > 0) {
+        if (ctx->attempt <= 4) {
+            const int k = (ctx->attempt + 1) / 2;
+            angle = ctx->sector + ((ctx->attempt & 1) ? 1.f : -1.f) * ctx->sectorStep * float(k);
+        } else {
+            angle = ctx->sector + float((ctx->seed + unsigned(ctx->attempt) * 7919u) % 628u) * 0.01f;
         }
     }
+    // Take the first valid node the search returns; reserveCarNode only rejects a node another car already holds.
+    const bool gotNode =
+        findCarNode(ctx->centre, angle, ctx->radius, ctx->seed + unsigned(ctx->attempt) * 7919u, &pos, &heading) &&
+        reserveCarNode(pos);
     if (!gotNode) {
-        logf(KEROSENE_LOG_WARNING, "car: no free road node 60-150 m from the zone in the faction sector");
+        ++ctx->attempt;
+        if (ctx->attempt < 8 && !stale()) {
+            repost();
+            return;
+        }
+        logf(KEROSENE_LOG_WARNING, "car: no free road node 40-200 m from the zone (own/neighbour/any sector)");
         abandon();
         return;
     }
@@ -1542,6 +1606,11 @@ void updateCars(double dt) {
                     ++i;
                     continue;
                 }
+                if (!c.driverLogged) {
+                    c.driverLogged = true;
+                    logf(KEROSENE_LOG_INFO, "car %d: driver %s after %.0f s", c.index, c.driverOk ? "ok" : "none",
+                         c.stateTimer);
+                }
                 if (!c.driverOk) {
                     ++i;  // keep waiting: the first drive order goes out only once a driver is seated
                     continue;
@@ -1574,6 +1643,11 @@ void updateCars(double dt) {
                     continue;
                 }
                 const float dgoal = dist3(c.pos, c.goal);
+                c.arriveLogTimer += kCarWatchSeconds;
+                if (c.arriveLogTimer >= 5.0) {
+                    c.arriveLogTimer = 0.0;
+                    logf(KEROSENE_LOG_INFO, "car %d: arrival %.0f m to goal", c.index, double(dgoal));
+                }
                 if (dgoal <= 12.f || (c.speed < 1.f && dgoal <= 30.f)) {
                     endCarDrive(c, true);
                     ++i;
@@ -1706,7 +1780,8 @@ void updateCarWaves(double dt) {
     ++g_carWavesSent;
     logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s) for faction %d", g_carWavesSent, cars, faction);
     for (int i = 0; i < cars; ++i) {
-        const bool police = g_policeCars && i == 0;
+        // Police cruisers only reinforce a law faction's wave; a gang faction always gets gang cars.
+        const bool police = g_policeCars && g_plans[faction].type == FT_LAW && i == 0;
         const int side = police ? policeFaction() : faction;
         const int type = police ? FT_LAW : g_plans[faction].type;
         int tableCount = 0;
@@ -1725,6 +1800,7 @@ void updateCarWaves(double dt) {
         ctx->anchor = (side >= 0 && side < g_planCount) ? g_anchor[side] : g_anchor[faction];
         ctx->sector = (side >= 0 && side < kMaxFactions) ? g_sectorAngle[side]
                                                          : g_sectorAngle[sectorFaction] + kPi;
+        ctx->sectorStep = 2.f * kPi / float(std::max(1, g_planCount));
         ctx->seed = g_warEpoch.load() * 1000u + unsigned(g_carsSent + 1);
         ctx->radius = float(g_radius);
         g_carJobs.fetch_add(1);
@@ -1846,6 +1922,7 @@ void startWar() {
     {
         std::lock_guard<std::mutex> lock(g_spawnPosMutex);
         g_usedSpawnPositions.clear();
+        g_usedSpawnAlive.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_carNodeMutex);
@@ -1854,7 +1931,11 @@ void startWar() {
 
     const float step = 2.f * kPi / float(std::max(1, g_planCount));
     const float sectorBase = rndAngle();
-    for (int i = 0; i < kMaxFactions; ++i) g_sectorAngle[i] = sectorBase + step * float(i);
+    for (int i = 0; i < kMaxFactions; ++i) {
+        float raw = sectorBase + step * float(i);
+        raw -= 2.f * kPi * std::floor(raw / (2.f * kPi));
+        g_sectorAngle[i] = raw;
+    }
     for (int i = 0; i < g_planCount; ++i) {
         g_anchor[i] = factionAnchor(i, g_zoneCentre);
         logf(KEROSENE_LOG_INFO, "faction %d: sector %.0f deg, anchor %.0f m from zone", i,
@@ -2133,6 +2214,13 @@ void markCombatActivityNear(const KeroVec3& at) {
     }
 }
 
+// A dead ped's spawn point no longer blocks a later wave: the slot is kept but marked free.
+void freeSpawnSlot(const Fighter& f) {
+    if (f.spawnPosIndex < 0) return;
+    std::lock_guard<std::mutex> lock(g_spawnPosMutex);
+    if (size_t(f.spawnPosIndex) < g_usedSpawnAlive.size()) g_usedSpawnAlive[size_t(f.spawnPosIndex)] = 0;
+}
+
 void pollFighters() {
     for (Fighter& f : g_fighters) {
         KeroPedInfoV1 info{};
@@ -2146,6 +2234,7 @@ void pollFighters() {
                 f.despawned = true;  // the game already dropped it; no slot left to free
                 recordDeath(f.faction);
                 removeBlip(f);
+                freeSpawnSlot(f);
             } else {
                 f.despawned = true;
             }
@@ -2163,6 +2252,7 @@ void pollFighters() {
             recordDeath(f.faction);
             markCombatActivityNear(f.pos);
             removeBlip(f);
+            freeSpawnSlot(f);
         }
     }
 }
@@ -2557,6 +2647,8 @@ void updateStatusEnd(double dt) {
 }
 
 void tickWar(double dt) {
+    // One road-spawn query per tick across all car jobs; the next frame tops it up.
+    g_carRoadBudget.store(1);
     g_elapsed += dt;
     g_pollTimer += dt;
     g_retargetTimer += dt;
