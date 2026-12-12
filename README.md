@@ -8,17 +8,73 @@ Ped War spawns its own micro-factions in a ring around the player, gives each fa
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
 and safety caps are all menu settings and are saved between sessions.
 
+[![CI](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/atatotata/kerosene-pedwar)](https://github.com/atatotata/kerosene-pedwar/releases)
+
 ## Requirements
 
-- Kerosene with the **World API** (addon API 1.2). Today that is a **custom Kerosene
-  build**; the change is not in an upstream release yet (upstream PR pending).
-- On a Kerosene without the World API the addon still loads, but its page shows only the
-  `Needs Kerosene with World API (addon API 1.2)` row.
+- The **LarpCity GTA VI emulator** (or a compatible build) with **ViceHook**
+  installed. Kerosene runs on ViceHook.
+- **Kerosene with the World API** (addon API 1.2). A stock Kerosene
+  0.11.0-alpha release does not have it yet; the World API is an upstream pull
+  request. The `-with-Kerosene-WorldAPI` release zip bundles a Kerosene build
+  that has it.
+- Ped War itself needs no ViceHook SDK, import library or extra DLLs: it talks
+  only to Kerosene's addon API table.
+
+On a Kerosene without the World API the addon still loads, but its page shows
+only the `Needs Kerosene with World API (addon API 1.2)` row.
 
 The addon declares addon ABI **1.1** so release Kerosene 0.10.2 does not reject it for a higher minor; the
 World API fields are detected with `KEROSENE_API_HAS`. The Kerosene loader only rejects a major mismatch.
 
-## Build and install
+## Install
+
+### Download
+
+Grab a zip from [Releases](https://github.com/atatotata/kerosene-pedwar/releases):
+
+- **`PedWar-<version>.zip`** - just the addon. Use it when Kerosene with the
+  World API is already installed and you only want Ped War or an update.
+- **`PedWar-<version>-with-Kerosene-WorldAPI.zip`** - Ped War plus a
+  ready-to-drop Kerosene build (`Kerosene.asi` and its `Kerosene\` data
+  folder). Use it for a fresh install or when your Kerosene does not have the
+  World API yet.
+
+The bundled Kerosene is built from upstream **Kerosene 0.11.0-alpha** plus the
+**World API pull request**, MIT-licensed (see `LICENSE-Kerosene`). It is not an
+official Kerosene build. Once the World API lands in an official Kerosene
+release, delete `Kerosene.asi` and the `Kerosene\` folder and install the
+official release instead; keep `PedWar.asi`.
+
+### Steps
+
+1. Close the game.
+2. Open your emulator's `mods\` folder (the one with `ViceHook.dll`). For the
+   common LarpCity/ViceHook layout that is `%LOCALAPPDATA%\victory\mods`,
+   `%LOCALAPPDATA%\darner\mods`, or the emulator's own `mods\` folder; check your
+   emulator's instructions if unsure.
+3. Copy everything from the zip into `mods\`:
+   - `PedWar.asi` (always)
+   - `Kerosene.asi` and the `Kerosene\` folder (only in the with-Kerosene zip;
+     keep the folder name)
+   - `README.md`, `INSTALL.txt`, `LICENSE`, `LICENSE-Kerosene` (optional docs)
+
+   Choose **Replace the files in the destination** if Windows asks.
+4. Start the game and open **Addons > Ped War** in the Kerosene menu. Press
+   **Start War**. Settings are saved between sessions.
+
+There is no installer, no admin rights and no internet requirement. See
+[INSTALL.txt](INSTALL.txt) for the same steps in plain text.
+
+### Upgrade and uninstall
+
+To upgrade, replace `PedWar.asi` (and Kerosene too if the release notes ask for
+a newer World API). To uninstall, close the game and delete `PedWar.asi`; delete
+`Kerosene.asi` and `Kerosene\` only if you also want the bundled Kerosene gone.
+Saved settings live in Kerosene's `values.ini` and can be removed by hand.
+
+## Build from source
 
 ```
 build.bat
@@ -26,8 +82,8 @@ build.bat
 
 The script finds `cl.exe` with vswhere (or uses an x64 Native Tools prompt) and compiles `src\pedwar.cpp`
 into `PedWar.asi`. It needs no ViceHook SDK or import library: the addon talks only to the addon API table.
-
-To install, drop `PedWar.asi` into `mods\` next to `Kerosene.asi`. There is no installer.
+`tools\package.ps1` builds and writes the release zips; pass
+`-KeroseneDir <built Kerosene checkout>` to also make the with-Kerosene zip.
 
 ## Header vendoring
 
@@ -49,8 +105,15 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-To build and package a release, run `tools\package.ps1`. It builds and writes
-`dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md` and `LICENSE`.
+The current header comes from `atatotata/Kerosene` `feature/world-api`; the
+pinned commit is in `include/VENDORED.md` and the release workflow builds the
+bundled Kerosene from that exact commit.
+
+To build and package a release locally, run `tools\package.ps1`. It builds and
+writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
+and `LICENSE`. Pass `-KeroseneDir <built Kerosene checkout>` to also write
+`dist\PedWar-<version>-with-Kerosene-WorldAPI.zip` with `Kerosene.asi`, its
+`Kerosene\` data folder and `LICENSE-Kerosene`.
 
 
 ## Menu
@@ -387,3 +450,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   handle, so whether a spawned ped is targeting the player cannot be read; the addon logs that limitation once
   per war instead of guessing.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
+
+## License
+
+Ped War is MIT-licensed; see [LICENSE](LICENSE). Author: otattemita <otakun@outlook.com>.
+
+The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from upstream 0.11.0-alpha plus the World API pull request. It is not an official Kerosene build.

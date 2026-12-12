@@ -1,0 +1,147 @@
+# Changelog
+
+All notable changes to Ped War are recorded here. The format is close to
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
+addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
+Kerosene World API (addon ABI 1.2).
+
+## [0.4.0] - 2026-12-12
+
+### Added
+
+- **Transport reinforcements**: boats, parachute drops, plane landings and
+  (experimental) trains can replace a car in the vehicle-wave scheduler. All
+  toggles are off by default and feature-detected against the World API.
+- Transport picker with **Auto**, **Cars only** and **Mixed**, using cached
+  `places_near` results for airports, marinas and stations.
+- Boat crews: water spawn and shore search, beaching drive, anchor and unload.
+- Parachute drops from a plane (tier 3, or escalation off), with parachute-state
+  tracking until landing.
+- Plane runway landings at a nearby airport (tier 4, or escalation off).
+- Experimental train crew at a station, off by default because a spawned train
+  can crash the game build.
+- Transport telemetry: pick, spawn, state, arrival/unload and per-type summaries.
+- Re-vendored `include/kerosene_addon.h` from
+  `atatotata/Kerosene` `feature/world-api` `6b84ea2` (verbatim; ABI 1.2).
+
+### Changed
+
+- Vehicle waves now ask the transport picker before spawning a car; a transport
+  can make a wave transport-only when car waves are off.
+- Transport counts against the same 12-vehicle and 48-world-ped limits as cars
+  and foot fighters, and every stop path despawns it.
+
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- **Escalation**: raise weapons and vehicles over time, with step interval,
+  start tier, max tier and optional re-arming of living fighters.
+- Tiered weapon loadouts per faction type and tiered car pools, with `ped_give_weapon`
+  when the World API provides it and a `ped_arm_set` fallback when it does not.
+- **Aircraft** on every other car wave: helicopter crew spawned out from the
+  zone, Circle & shoot or Land & rappel behaviour, max-aircraft setting and
+  despawn on pilot death.
+- Escalation and aircraft telemetry and a war-end aircraft summary.
+- Vendored Kerosene World API header, `tools/vendor-header.ps1`,
+  `tools/package.ps1`, MIT LICENSE and release notes in the README.
+
+### Fixed
+
+- Cars and aircraft are cleaned up on every stop path alongside peds and blips.
+
+## [0.2.3] - 2026-12-12
+
+### Added
+
+- **Pursue enemies** for far or idle fighters, in Squad or Individual mode, with
+  an engage range, lateral spread, re-targeting, cooldown and failure tracking.
+- **Spawn centring** checks: each batch logs its real centroid and spread, and
+  stacked spawns are counted.
+
+### Fixed
+
+- Car driver gate: the first drive order waits until a live driver is seated.
+- Car drive recovery: re-issues normal, rush and avoid orders when stalled, then
+  gives up after a timeout.
+- Pursuit is skipped by stalemate pushes while a fighter is already chasing.
+
+## [0.2.2] - 2026-12-12
+
+### Added
+
+- **Spawn near cover** preference, setting `KEROSENE_SPAWN_PREFER_COVER` against
+  the nearest hostile faction anchor. The hint never fails a spawn and shows a
+  "Needs newer Kerosene" row on an older header.
+
+## [0.2.1] - 2026-12-12
+
+### Added
+
+- Per-faction angular sectors, so each faction deploys as a group in its own
+  area instead of around the whole ring.
+- Addon-side separation: unique query seeds, pre-jittered query centres and
+  minimum spacing, with stacked-spawn telemetry.
+- Sector-aware car spawns that try the faction's sector, neighbours and then
+  wider angles, and reserve road nodes per wave.
+
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- **Vehicle reinforcement waves**: crewed cars spawn on road nodes, drive to the
+  fight, unload and remain as cover. Settings for interval, cars per wave, crew
+  per car, max cars alive and police cars.
+- Car telemetry (spawn, driver gate, arrival, give-up, unload) and a war-end car
+  summary.
+- Police cars join the law faction, or a dedicated police side when the war has
+  no law faction.
+
+### Fixed
+
+- Car crews count against the shared world-ped cap and wave room.
+- Every stop path despawns cars and reports the count in the cleanup line.
+
+## [0.1.2] - 2026-12-11
+
+### Added
+
+- Telemetry through Kerosene's log with the `pedwar:` prefix.
+- World-ped cap handling: effective cap, wave room, skip and limit warnings.
+- Batched worker spawns (at most a few peds per job, jobs re-post themselves).
+- Full cleanup logging on every stop path.
+- Stalemate pushes after a period without deaths.
+- Distinct local model pools per faction.
+
+### Fixed
+
+- Dead peds are recycled for wave room after their bodies are despawned.
+
+## [0.1.1] - 2026-12-11
+
+### Added
+
+- Player relations for Watching, Join faction A and Target roles, with a
+  target-selection fallback on older runtimes.
+- Per-ped accuracy and faction blip colours.
+
+## [0.1.0] - 2026-12-11
+
+### Added
+
+- First release: a Kerosene World API faction war addon. 2-4 factions spawn in a
+  ring around the player, get relationship sides, weapons and combat styles, and
+  fight under Addons > Ped War.
+- War zone radius, follow/fixed mode, timer/last-standing/endless end conditions,
+  intensity presets, gang or gangs-vs-police formations, locals and animals.
+- Foot reinforcement waves, safety caps, clean-up and saved settings.
+
+[0.4.0]: https://github.com/atatotata/kerosene-pedwar/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/atatotata/kerosene-pedwar/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/atatotata/kerosene-pedwar/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/atatotata/kerosene-pedwar/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/atatotata/kerosene-pedwar/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/atatotata/kerosene-pedwar/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/atatotata/kerosene-pedwar/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/atatotata/kerosene-pedwar/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/atatotata/kerosene-pedwar/releases/tag/v0.1.0

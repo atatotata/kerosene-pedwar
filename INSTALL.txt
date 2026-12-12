@@ -1,0 +1,118 @@
+PED WAR 0.4.0  -  install guide
+===============================
+
+Ped War is a free addon for Kerosene. It stages a faction war around the
+player: small gangs (or gangs vs police), vehicle, boat, parachute, plane and
+train reinforcements, escalation, pursuit and cover spawning, all under
+Addons > Ped War in the Kerosene menu.
+
+Ped War is MIT-licensed. Source and releases:
+https://github.com/atatotata/kerosene-pedwar
+
+
+REQUIREMENTS
+------------
+
+- The LarpCity GTA VI emulator (or a compatible build) with ViceHook installed.
+  Kerosene runs on ViceHook.
+- Kerosene with the World API (addon API 1.2). A stock Kerosene 0.11.0-alpha
+  release does not have it yet; the change is an upstream pull request.
+- Ped War itself needs no ViceHook SDK or extra DLLs: addon .asi files talk to
+  Kerosene's addon API table.
+
+If Kerosene does not have the World API, Ped War still loads, but its page only
+shows "Needs Kerosene with World API (addon API 1.2)".
+
+
+WHICH ZIP
+---------
+
+PedWar-0.4.0.zip
+    Just the addon. Pick this when Kerosene (with the World API) is already
+    installed and you only want to update Ped War.
+
+PedWar-0.4.0-with-Kerosene-WorldAPI.zip
+    Ped War plus a ready-to-drop Kerosene build: Kerosene.asi and its Kerosene\
+    data folder, built from upstream Kerosene 0.11.0-alpha plus the World API
+    pull request (MIT). Pick this for a fresh install or when your Kerosene does
+    not have the World API yet.
+
+The bundled Kerosene is a convenience copy. Once the World API is in an
+official Kerosene release, delete Kerosene.asi and the Kerosene\ folder from
+your mods folder and install the official Kerosene release instead; keep
+PedWar.asi.
+
+
+INSTALL
+-------
+
+1. Close the game.
+
+2. Open your emulator's mods folder. For the common LarpCity / ViceHook layout
+   the game loads mods from one of these:
+
+       %LOCALAPPDATA%\victory\mods
+       %LOCALAPPDATA%\darner\mods
+       ...\Grand Theft Auto VI\mods        (or your emulator's mods folder)
+
+   See your emulator's own instructions if unsure. ViceHook.dll must be there.
+
+3. Copy EVERYTHING from the zip into that mods folder:
+
+       PedWar.asi              the addon
+       Kerosene.asi            only in the with-Kerosene zip
+       Kerosene\               only in the with-Kerosene zip (keep the name)
+       README.md, INSTALL.txt, LICENSE, LICENSE-Kerosene
+                               documentation and licences; optional to keep
+
+   If Windows asks, choose "Replace the files in the destination".
+
+4. Start the game, open the Kerosene menu, go to Addons > Ped War, and press
+   Start War. Settings are saved between sessions in Kerosene's values.ini.
+
+Nothing else is needed: no installer, no admin rights, no internet.
+
+
+UPGRADING
+---------
+
+Replace PedWar.asi with the new one. The addon-only zip is enough; your
+Kerosene stays as it is. If a release note says the addon now needs a newer
+World API, update Kerosene too (or use the with-Kerosene zip).
+
+
+UNINSTALL
+---------
+
+Close the game and delete PedWar.asi from the mods folder. To remove the bundled
+Kerosene as well, delete Kerosene.asi and the Kerosene\ folder. Remove any
+PedWar section from Kerosene's values.ini if you want the saved settings gone;
+the addon leaves nothing else behind.
+
+If Ped War was the only reason you installed Kerosene, uninstalling Kerosene is
+safe once no other addon uses it.
+
+
+TROUBLESHOOTING
+---------------
+
+- No Ped War page: check Kerosene.asi is in mods\ and ViceHook is loading
+  (ViceHook.log should mention Kerosene). If the page says the World API is
+  missing, use the with-Kerosene zip or update Kerosene.
+- Something goes wrong in game: see the "Kerosene with World API" row and the
+  action log. Ped War writes every event through Kerosene's log with the
+  "pedwar:" prefix; filter ViceHook.log for "pedwar:" and attach those lines to
+  a bug report.
+- Trains are experimental. The game build can still crash on a spawned train,
+  so the train toggle is off by default and should stay off unless you want to
+  test it.
+
+
+LICENCES
+--------
+
+Ped War: MIT (see LICENSE).
+Bundled Kerosene: MIT (see LICENSE-Kerosene). Kerosene is
+Copyright (c) the Kerosene contributors, upstream https://github.com/ACDevkit/Kerosene.
+Ped War's bundled Kerosene is upstream 0.11.0-alpha plus the World API pull
+request; it is not an official Kerosene build.

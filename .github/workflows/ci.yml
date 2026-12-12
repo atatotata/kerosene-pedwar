@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build addon
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build PedWar.asi
+        shell: cmd
+        run: cmd /c "build.bat < nul"
+
+      - name: Check exports
+        shell: pwsh
+        run: |
+          $exports = dumpbin /exports PedWar.asi | Select-String -Pattern 'kerosene_addon_(info|init|shutdown)'
+          $exports | ForEach-Object { $_.Line.Trim() }
+          $count = ($exports | Measure-Object).Count
+          if ($count -ne 3) { throw "Expected 3 Kerosene addon exports, found $count" }
+
+      - name: Upload PedWar.asi
+        uses: actions/upload-artifact@v4
+        with:
+          name: PedWar-asi
+          path: PedWar.asi
+          if-no-files-found: error

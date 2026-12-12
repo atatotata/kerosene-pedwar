@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and package
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out addon
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Read version and Kerosene pin
+        id: vars
+        shell: pwsh
+        run: |
+          $source = Get-Content -Raw -LiteralPath 'src/pedwar.cpp'
+          if ($source -match 'snprintf\s*\([^)]*version[^;]*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+            $version = $Matches[1]
+          } else {
+            throw 'Could not read the version string from src/pedwar.cpp'
+          }
+
+          $vendored = Get-Content -Raw -LiteralPath 'include/VENDORED.md'
+          if ($vendored -notmatch '\*\*Commit:\*\* `([0-9a-fA-F]{40})`') {
+            throw 'include/VENDORED.md does not pin a full 40-character commit'
+          }
+          $sha = $Matches[1]
+
+          if ($vendored -notmatch '\*\*Source repo:\*\* (\S+)') {
+            throw 'include/VENDORED.md does not name a source repo'
+          }
+          $repo = $Matches[1] -replace '^https?://github\.com/', '' -replace '\.git$', '' -replace '/$', ''
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "kerosene_sha=$sha" >> $env:GITHUB_OUTPUT
+          "kerosene_repo=$repo" >> $env:GITHUB_OUTPUT
+          Write-Host "Ped War $version, Kerosene $repo@$sha"
+
+      # `< nul` feeds EOF to build.bat's pause, so the step never waits for a key.
+      - name: Build PedWar.asi
+        shell: cmd
+        run: cmd /c "build.bat < nul"
+
+      - name: Check out Kerosene at the vendored commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.vars.outputs.kerosene_repo }}
+          ref: ${{ steps.vars.outputs.kerosene_sha }}
+          path: kerosene
+
+      # Kerosene's build.bat finds MSVC (or uses the one ilammy set up), builds
+      # ViceHook.lib from the SDK's .def, and needs no Python or extra SDK paths.
+      - name: Build Kerosene.asi
+        shell: cmd
+        working-directory: kerosene
+        run: cmd /c "build.bat < nul"
+
+      - name: Package zips
+        shell: pwsh
+        run: ./tools/package.ps1 -NoBuild -KeroseneDir kerosene
+
+      - name: Read the CHANGELOG section
+        id: changelog
+        shell: pwsh
+        run: |
+          $version = '${{ steps.vars.outputs.version }}'
+          $lines = Get-Content -LiteralPath 'CHANGELOG.md'
+          $startPattern = '^## \[' + [regex]::Escape($version) + '\]'
+          $start = -1
+          $end = $lines.Count
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($start -lt 0 -and $lines[$i] -match $startPattern) { $start = $i; continue }
+            if ($start -ge 0 -and $i -gt $start -and $lines[$i] -match '^## \[') { $end = $i; break }
+          }
+          if ($start -ge 0) {
+            $body = ($lines[$start..($end - 1)] -join "`n").Trim()
+          } else {
+            $body = "Ped War $version"
+            Write-Warning "No CHANGELOG.md section for $version; using a short body"
+          }
+          Set-Content -LiteralPath 'release-body.md' -Value $body -Encoding utf8
+
+      - name: Upload zips as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PedWar-${{ steps.vars.outputs.version }}-zips
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          body_path: release-body.md
+          fail_on_unmatched_files: true
