@@ -20,6 +20,7 @@ constexpr int kAnimalFaction = 4;
 constexpr int kSideCount = 5;
 constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
 constexpr float kPi = 3.14159265358979f;
+constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
 
 // ---- settings (saved by Kerosene) ---------------------------------------------------------------
 int g_intensity = 1;       // 0 Skirmish 4v4, 1 Brawl 8v8, 2 Warzone 12v12
@@ -36,7 +37,7 @@ int g_waves = 0;           // reinforcement waves on/off
 int g_waveInterval = 45;   // seconds, 20..120
 int g_waveSize = 4;        // peds per wave, 1..8
 int g_maxAliveWave = 32;   // reinforcements stop at this many alive, cap 40
-int g_maxTotal = 40;       // safety cap for all owned peds, cap 48
+int g_maxTotal = 40;       // cap on owned peds at once, cap 48
 int g_role = 0;            // 0 watching, 1 join faction A, 2 target
 int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at start
 int g_blips = 0;           // faction blips on/off
@@ -83,6 +84,11 @@ const char* const kPoliceModels[] = {"s_m_x_aa_armoredswat_00", "s_m_x_aa_lighta
 const char* const kLocalModels[] = {"a_m_m_myways_00", "a_m_o_aa_genpopcuban_mixed_mixed_mid_00",
                                     "a_m_o_aa_genpopretireecasual_mixed_mixed_mid_00",
                                     "a_m_m_aa_touristhigh_mixed_mixed_high_00"};
+constexpr int kLocalModelCount = int(sizeof(kLocalModels) / sizeof(kLocalModels[0]));
+// Per-faction model pools for "Use locals": each local faction gets a distinct subset of the ambient models,
+// with its own gang set mixed in if there are fewer local models than factions. Sized for locals + a full set.
+constexpr int kLocalPoolMax = kLocalModelCount + 6;
+const char* g_localPool[kMaxFactions][kLocalPoolMax];
 const char* const kAnimalModels[] = {"crm_coyote_m_00", "crm_bobcat_florida_m_00",
                                      "crm_boar_wild_m_00", "crm_bear_blackamerican_m_00"};
 
@@ -120,6 +126,8 @@ struct Fighter {
     bool animal = false;
     bool alive = true;
     bool configured = false;
+    bool despawned = false;
+    double deadSince = -1.0;
     int accuracy = -1;
     int blip = 0;
     float hp = 0.f;
@@ -150,6 +158,8 @@ double g_pollTimer = 0.0, g_retargetTimer = 0.0, g_animalTimer = 0.0, g_wantedTi
 double g_waveTimer = 0.0, g_stalemateTimer = 0.0, g_zoneTimer = 0.0;
 int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
+double g_lastDeathTime = 0.0;
+double g_lastPushTime = -1.0;
 int g_waveIndex = 0;
 bool g_wantedWasZero = false;
 
@@ -167,6 +177,7 @@ int g_playerRelationCode[kSideCount] = {KEROSENE_OK, KEROSENE_OK, KEROSENE_OK, K
 std::atomic<bool> g_spawnLimitHit{false};
 int g_effectiveCap = 0;       // min(Max total, Kerosene world-ped limit) chosen at war start
 int g_effectiveMaxAlive = 0;  // g_maxAliveWave clamped to the same cap
+bool g_waveSkipLogged = false;
 
 void refreshStartLabel();
 void stopWar(const char* reason);
@@ -334,7 +345,9 @@ void logf(int level, const char* fmt, ...) {
 // live value, so the compiled constant from kerosene_addon.h is authoritative: it is the value the server checks.
 int worldPedLimit() { return int(KEROSENE_MAX_WORLD_PEDS); }
 int ownedPedCount() {
-    int n = int(g_fighters.size());  // includes the dead, which still hold a world slot until despawned
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (!f.despawned) ++n;  // includes the dead, which still hold a world slot until despawned
     std::lock_guard<std::mutex> lock(g_pendingMutex);
     n += int(g_pending.size());
     return n;
@@ -361,6 +374,12 @@ int totalAlive() {
     for (const Fighter& f : g_fighters)
         if (f.alive) ++n;
     return n;
+}
+float totalHp() {
+    float hp = 0.f;
+    for (const Fighter& f : g_fighters)
+        if (f.alive) hp += f.hp;
+    return hp;
 }
 int aliveGroups() {
     int n = 0;
@@ -400,10 +419,33 @@ void fillPlan(FactionPlan& p, int type, int index, int gangStart) {
     }
 }
 
+void buildLocalPool(int index, int localIndex, int localTotal, int gangStart) {
+    // Each local faction takes a distinct slice of the ambient models; if there are fewer models than factions,
+    // append that faction's gang set so no two factions end up with the same pool.
+    const int subset = std::max(1, kLocalModelCount / std::max(1, localTotal));
+    int n = 0;
+    for (int m = 0; m < subset && n < kLocalPoolMax; ++m) {
+        const int model = (localIndex * subset + m) % kLocalModelCount;
+        bool dup = false;
+        for (int k = 0; k < n; ++k)
+            if (g_localPool[index][k] == kLocalModels[model]) dup = true;
+        if (!dup) g_localPool[index][n++] = kLocalModels[model];
+    }
+    if (kLocalModelCount < localTotal) {
+        const ModelSet& fallback = kGangSets[(gangStart + index) % kGangSetCount];
+        for (int m = 0; m < fallback.count && n < kLocalPoolMax; ++m)
+            g_localPool[index][n++] = fallback.models[m];
+    }
+    g_plans[index].models = g_localPool[index];
+    g_plans[index].modelCount = n;
+}
+
 void buildPlans() {
     g_planCount = clampInt(g_factionCount, 2, kMaxFactions);
     const int gangStart = g_rotation % kGangSetCount;
     ++g_rotation;
+    int types[kMaxFactions];
+    int localTotal = 0;
     for (int i = 0; i < g_planCount; ++i) {
         int type = FT_GANG;
         if (g_formation == 1) {
@@ -414,7 +456,16 @@ void buildPlans() {
             type = pick == 0 ? FT_GANG : (pick == 1 ? FT_LAW : FT_LOCAL);
         }
         if (g_useLocals && type == FT_GANG) type = FT_LOCAL;
-        fillPlan(g_plans[i], type, i, gangStart);
+        types[i] = type;
+        if (type == FT_LOCAL) ++localTotal;
+    }
+    int localIndex = 0;
+    for (int i = 0; i < g_planCount; ++i) {
+        fillPlan(g_plans[i], types[i], i, gangStart);
+        if (types[i] == FT_LOCAL) {
+            buildLocalPool(i, localIndex, localTotal, gangStart);
+            ++localIndex;
+        }
     }
     fillPlan(g_animalPlan, FT_ANIMAL, kAnimalFaction, gangStart);
 }
@@ -528,6 +579,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
 void despawnBatch(const std::vector<Fighter>& batch) {
     if (!g_api) return;
     for (const Fighter& f : batch) {
+        if (f.despawned) continue;  // already freed its slot (e.g. the corpse job ran or the handle went bad)
         if (handleValid(f.h)) g_api->despawn(g_api->context, f.h);
         if (f.blip > 0 && hasBlips(g_api)) g_api->blip_remove(g_api->context, f.blip);
     }
@@ -688,6 +740,19 @@ void cleanupNow(std::vector<Fighter>& list) {
     list.clear();
 }
 
+// Dead fighters keep Kerosene's world-ped slot until despawned. Free the corpses in one batched worker job a few
+// seconds after death so waves get their room back.
+void despawnCorpses() {
+    std::vector<Fighter> gone;
+    for (Fighter& f : g_fighters) {
+        if (f.alive || f.despawned || f.deadSince < 0.0) continue;
+        if (g_elapsed - f.deadSince < kCorpseDespawnDelay) continue;
+        gone.push_back(f);  // copy keeps despawned=false so the worker job actually despawns it
+        f.despawned = true;
+    }
+    if (!gone.empty()) cleanupNow(gone);
+}
+
 // ---- blips --------------------------------------------------------------------------------------
 uint32_t blipSprite(int faction) {
     static const char* const kStyles[] = {"blip_style_heat_vehicle", "blip_style_cop_persistent",
@@ -819,7 +884,10 @@ void startWar() {
     g_zoneTimer = 0.0;
     g_stalemateDeaths = 0;
     g_stalemateHp = -1.f;
+    g_lastDeathTime = 0.0;
+    g_lastPushTime = -1.0;
     g_waveIndex = 0;
+    g_waveSkipLogged = false;
     g_spawnFailed = false;
     g_cancelSpawn = false;
 
@@ -951,7 +1019,7 @@ void stopWar(const char* reason) {
     }
     int peds = 0;
     for (const Fighter& f : doomed)
-        if (handleValid(f.h)) ++peds;
+        if (handleValid(f.h) && !f.despawned) ++peds;
     cleanupNow(doomed);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sidesReset);
 
@@ -1068,6 +1136,7 @@ void recordDeath(int faction) {
     ++g_deaths;
     if (faction >= 0 && faction < kSideCount) ++g_deathsByFaction[faction];
     if (g_firstDeathTime < 0.0) g_firstDeathTime = g_elapsed;
+    g_lastDeathTime = g_elapsed;
 }
 
 void pollFighters() {
@@ -1078,8 +1147,13 @@ void pollFighters() {
         if (rc == KEROSENE_BAD_HANDLE) {
             if (f.alive) {
                 f.alive = false;
+                f.hp = 0.f;
+                f.deadSince = g_elapsed;
+                f.despawned = true;  // the game already dropped it; no slot left to free
                 recordDeath(f.faction);
                 removeBlip(f);
+            } else {
+                f.despawned = true;
             }
             continue;
         }
@@ -1088,43 +1162,76 @@ void pollFighters() {
         f.hp = float(info.health);
         if (f.alive && !info.alive) {
             f.alive = false;
+            f.hp = 0.f;
+            f.deadSince = g_elapsed;
             recordDeath(f.faction);
             removeBlip(f);
         }
     }
 }
 
-void pushFaction(int faction) {
-    std::vector<size_t> members;
-    for (size_t i = 0; i < g_fighters.size(); ++i)
-        if (g_fighters[i].faction == faction && g_fighters[i].alive) members.push_back(i);
-    if (members.size() < 2) return;
-    KeroVec3 centroid{};
+bool factionCentroid(int faction, KeroVec3& out) {
+    KeroVec3 c{};
     int n = 0;
-    for (const Fighter& other : g_fighters) {
-        if (!other.alive || !areEnemies(faction, other.faction)) continue;
-        centroid.x += other.pos.x;
-        centroid.y += other.pos.y;
-        centroid.z += other.pos.z;
+    for (const Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.faction != faction) continue;
+        c.x += f.pos.x;
+        c.y += f.pos.y;
+        c.z += f.pos.z;
         ++n;
     }
-    if (n > 0) {
-        centroid.x /= float(n);
-        centroid.y /= float(n);
-        centroid.z /= float(n);
-    } else if (faction < g_planCount) {
-        centroid = g_anchor[faction];
-    } else {
-        return;
+    if (n == 0) return false;
+    out.x = c.x / float(n);
+    out.y = c.y / float(n);
+    out.z = c.z / float(n);
+    return true;
+}
+
+// Send half of a faction 60% of the way toward the nearest enemy faction's centroid, then fight the nearest enemy.
+void pushFaction(int faction) {
+    KeroVec3 own{};
+    if (!factionCentroid(faction, own)) return;
+    KeroVec3 target{};
+    bool have = false;
+    float bestDist = 1e9f;
+    for (int other = 0; other < kSideCount; ++other) {
+        if (other == faction || !areEnemies(faction, other)) continue;
+        KeroVec3 c{};
+        if (!factionCentroid(other, c)) continue;
+        const float d = dist3(own, c);
+        if (d < bestDist) {
+            bestDist = d;
+            target = c;
+            have = true;
+        }
     }
-    for (size_t k = 0; k < members.size(); k += 2)
-        g_api->ped_go_to(g_api->context, g_fighters[members[k]].h, centroid, 1.0f);
+    if (!have) {
+        if (faction < g_planCount) target = g_anchor[faction];
+        else return;
+    }
+    std::vector<size_t> members;
+    for (size_t i = 0; i < g_fighters.size(); ++i)
+        if (g_fighters[i].faction == faction && g_fighters[i].alive && !g_fighters[i].despawned) members.push_back(i);
+    for (size_t k = 0; k < members.size(); k += 2) {
+        Fighter& f = g_fighters[members[k]];
+        KeroVec3 point{};
+        point.x = f.pos.x + (target.x - f.pos.x) * 0.6f;
+        point.y = f.pos.y + (target.y - f.pos.y) * 0.6f;
+        point.z = f.pos.z + (target.z - f.pos.z) * 0.6f;
+        g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
+        const KeroHandle enemy = chooseTarget(f, false);
+        if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+    }
 }
 
 void stalematePush() {
     for (int faction = 0; faction < g_planCount; ++faction) pushFaction(faction);
     if (g_animalCount > 0) pushFaction(kAnimalFaction);
     ++g_pushes;
+    g_lastPushTime = g_elapsed;
+    const double without = g_elapsed - g_lastDeathTime;
+    logf(KEROSENE_LOG_INFO, "stalemate push #%d after %.0f s without deaths", g_pushes,
+         without < 0.0 ? 0.0 : without);
 }
 
 void updateWaves(double dt) {
@@ -1135,11 +1242,18 @@ void updateWaves(double dt) {
     g_waveTimer = 0.0;
 
     const int alive = totalAlive();
-    const int owned = ownedPedCount();  // the dead still hold a world-ped slot until despawned
+    const int owned = ownedPedCount();  // live owned peds; dead ones are despawned a few seconds after death
     const int roomWave = g_effectiveMaxAlive - alive;
     const int roomTotal = g_effectiveCap - owned;
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
-    if (count <= 0) return;
+    if (count <= 0) {
+        if (!g_waveSkipLogged) {
+            g_waveSkipLogged = true;
+            logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d", alive, g_effectiveMaxAlive, owned,
+                 g_effectiveCap);
+        }
+        return;
+    }
 
     int faction = 0;
     int fewest = factionAlive(0);
@@ -1202,6 +1316,7 @@ void tickWar(double dt) {
     if (g_pollTimer >= 0.5) {
         g_pollTimer = 0.0;
         pollFighters();
+        despawnCorpses();
     }
 
     if (g_retargetTimer >= 3.0) {
@@ -1239,20 +1354,22 @@ void tickWar(double dt) {
 
     updateWaves(dt);
 
-    if (g_stalemateTimer >= 10.0) {
+    // Stalemate: no deaths for 15 s and less than a 5% drop in total HP over that window, at most one push every 12 s.
+    if (g_stalemateTimer >= 1.0) {
         g_stalemateTimer = 0.0;
-        float hp = 0.f;
-        int maxHp = 0;
-        for (const Fighter& f : g_fighters)
-            if (f.alive) {
-                hp += f.hp;
-                maxHp += 100;
-            }
-        const bool stalled = g_stalemateHp >= 0.f && g_deaths == g_stalemateDeaths &&
-                             std::fabs(hp - g_stalemateHp) < float(std::max(1, maxHp)) * 0.02f;
-        if (stalled) stalematePush();
-        g_stalemateHp = hp;
-        g_stalemateDeaths = g_deaths;
+        const float hp = totalHp();
+        if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
+            g_stalemateDeaths = g_deaths;
+            g_stalemateHp = hp;
+        }
+        const double sinceDeath = g_elapsed - g_lastDeathTime;
+        const double sincePush = g_lastPushTime < 0.0 ? 1e9 : g_elapsed - g_lastPushTime;
+        const bool hpStalled = g_stalemateHp > 0.f && (g_stalemateHp - hp) < 0.05f * g_stalemateHp;
+        if (sinceDeath >= 15.0 && sincePush >= 12.0 && hpStalled) {
+            stalematePush();
+            g_stalemateDeaths = g_deaths;
+            g_stalemateHp = hp;
+        }
     }
 
     if (g_spawnFailed && g_fighters.empty()) {
@@ -1322,7 +1439,7 @@ void KEROSENE_CALL onCleanNow(void*) {
     }
     int peds = 0;
     for (const Fighter& f : leftovers)
-        if (handleValid(f.h)) ++peds;
+        if (handleValid(f.h) && !f.despawned) ++peds;
     const int sides = resetPlayerRelations();
     cleanupNow(leftovers);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
@@ -1416,8 +1533,8 @@ void buildMenus() {
         saveItem(g_api->add_int(ctx, g_factionsMenu, "Factions", "How many factions fight (2-4).",
                                 g_factionCount, 2, 4, 1, "%d", onFactionCount, nullptr));
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Use locals",
-                                   "Use ambient local models instead of gang members.", g_useLocals, onUseLocals,
-                                   nullptr));
+                                   "Use ambient local models instead of gang members; each faction gets its own pool.",
+                                   g_useLocals, onUseLocals, nullptr));
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Include animals",
                                    "Add a hostile animal pack to the war.", g_includeAnimals, onAnimals, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Combat style", "How spawned peds fight.",
@@ -1451,7 +1568,7 @@ void buildMenus() {
         g_api->add_action(ctx, g_safetyMenu, "Clean up now", "Despawn everything this addon spawned.",
                           onCleanNow, nullptr);
         saveItem(g_api->add_int(ctx, g_safetyMenu, "Max total peds",
-                                "Safety cap for all owned peds; the World API caps at 48.", g_maxTotal, 8, 48, 4,
+                                "Cap on peds owned at once; the World API caps at 48.", g_maxTotal, 8, 48, 4,
                                 "%d", onMaxTotal, nullptr));
         g_api->add_info(ctx, g_safetyMenu, "World ped cap",
                         "Effective cap after Kerosene's per-addon world-ped limit.", capText, nullptr);
@@ -1534,7 +1651,7 @@ void addonShutdown() {
         }
         int peds = 0;
         for (const Fighter& f : doomed)
-            if (handleValid(f.h)) ++peds;
+            if (handleValid(f.h) && !f.despawned) ++peds;
         const int sides = resetPlayerRelations();
         cleanupNow(doomed);
         logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d blips, %d sides reset", peds, blips, sides);
