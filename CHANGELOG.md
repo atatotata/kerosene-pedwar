@@ -5,6 +5,30 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [0.5.1] - 2026-12-14
+
+Crash and behaviour fixes from the handoff review. Local only; not pushed.
+
+### Fixed
+
+- Crash: `pollFighters` no longer calls `ped_info` on fighters already known dead or despawned, and
+  `findPlayer` and the recruit scan skip `alive == 0` peds before reading or targeting them. This
+  was the 12/14 crash (`GET_CURRENT_TARGET_FOR_PED` null deref reached through `api_ped_info`).
+- Follow mode has a 1 Hz relocate pass: fighters beyond 0.9x the radius walk back to their
+  faction anchor, and beyond 2x they are reclaimed (recruits released) and respawned on the new
+  ring within budget. All `kMaxFactions` anchors update, not only the planned ones.
+- Waves are gated on fighters alive within 1.5x the radius of the zone, not the global alive
+  count; stranded far-away fighters are reclaimed by the relocate pass in both zone modes.
+- Radius scaling: `anchorDistance` is 0.4x the radius (floor 20 m) and `perPedRadius` is 0.15x
+  (3..45 m), so a 300 m zone actually spreads out; foot spawns use `g_spawnMin`/`g_spawnMax`.
+- Removed the per-batch re-centre in `startJob`; each wave takes one zone snapshot and uses it
+  for both the spawn anchors and the log line.
+- Stalemate push blends its target toward the faction anchor and skips factions already
+  engaged near it.
+- Transport places rescan only after the zone moved more than 0.5x the radius, throttled and
+  posted through `post_job` instead of rescanning synchronously in the tick.
+- Telemetry logs the player position and its distance from the zone.
+
 ## [0.5.0] - 2026-12-14
 
 Re-implemented after the original 0.5.0 source was lost.

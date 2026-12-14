@@ -193,6 +193,10 @@ struct Fighter {
 };
 
 std::vector<Fighter> g_fighters;
+void cleanupNow(std::vector<Fighter>& list);  // defined after the spawn jobs; relocatePass reclaims before it
+int carCrewPending();
+int airCrewPending();
+int transportCrewPending();
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
 
@@ -578,10 +582,10 @@ void setSpawnCoverHint(Q& q, bool on, const KeroVec3& cover) {
     }
 }
 
-// Faction sectors: one slice of the circle per faction, rotated by a random base each war. Anchors sit
-// clamp(0.5 x radius, 20, 60) m from the zone centre so a group deploys inside the loaded range.
-float anchorDistance() { return clampf(float(g_radius) * 0.5f, 20.f, 60.f); }
-float perPedRadius() { return std::max(3.f, std::min(25.f, float(g_radius) * 0.35f)); }
+// Faction sectors: one slice of the circle per faction, rotated by a random base each war. Anchors scale with
+// the radius (0.4 x r, floor 20 m) so a 300 m zone actually spreads the factions out instead of stacking them.
+float anchorDistance() { return std::max(20.f, float(g_radius) * 0.4f); }
+float perPedRadius() { return clampf(float(g_radius) * 0.15f, 3.f, 45.f); }
 KeroVec3 factionAnchor(int faction, const KeroVec3& centre) {
     const float a = g_sectorAngle[faction];
     const float d = anchorDistance();
@@ -938,6 +942,14 @@ int totalAlive() {
         if (f.alive) ++n;
     return n;
 }
+// Alive inside a radius of the zone: the gate for waves and the follow-mode relocate pass.
+int aliveWithin(float factor) {
+    int n = 0;
+    const float r = float(g_radius) * factor;
+    for (const Fighter& f : g_fighters)
+        if (f.alive && !f.despawned && dist3(f.pos, g_zoneCentre) <= r) ++n;
+    return n;
+}
 float totalHp() {
     float hp = 0.f;
     for (const Fighter& f : g_fighters)
@@ -1278,15 +1290,6 @@ void startJob(void* user) {
     StartCtx* ctx = static_cast<StartCtx*>(user);
     if (!ctx) return;
     const unsigned epoch = ctx->epoch;
-    // Follow mode moves the zone with the player: re-centre this batch's anchors on the current zone so the whole
-    // batch still lands around its own anchor instead of a stale deployment snapshot.
-    if (g_zoneMode == 1 && g_warActive && epoch == g_warEpoch.load()) {
-        KeroVec3 here{};
-        if (g_api->player_pos(g_api->context, &here) == KEROSENE_OK) {
-            ctx->centre = here;
-            for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = factionAnchor(i, here);
-        }
-    }
     std::vector<Fighter> batch;
     const auto stale = [epoch] { return g_cancelSpawn || epoch != g_warEpoch.load(); };
     bool stopped = false;
@@ -1299,8 +1302,8 @@ void startJob(void* user) {
                 ctx->k = 0;
                 continue;
             }
-            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], 3.f, perPedRadius(),
-                                        ctx->anchors, epoch, batch);
+            const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], float(g_spawnMin),
+                                        float(g_spawnMax), ctx->anchors, epoch, batch);
             ++ctx->k;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -1349,6 +1352,7 @@ struct WaveCtx {
     int done = 0;
     FactionPlan plan;
     KeroVec3 anchor;
+    KeroVec3 centre;   // one zone snapshot per wave, shared by the spawn anchors and the log
     KeroVec3 anchors[kMaxFactions];
     unsigned epoch;
 };
@@ -1362,8 +1366,8 @@ void waveJob(void* user) {
     int inBatch = 0;
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
-        const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor, 3.f,
-                                    perPedRadius(), ctx->anchors, epoch, batch);
+        const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
+                                    float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, batch);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -1372,7 +1376,7 @@ void waveJob(void* user) {
         }
         if (rc == KEROSENE_OK) ++inBatch;
     }
-    logSpawnBatch(batch, g_zoneCentre, ctx->anchors);
+    logSpawnBatch(batch, ctx->centre, ctx->anchors);
     commitBatch(batch, epoch);
     const bool stale = g_cancelSpawn || epoch != g_warEpoch.load();
     if (stopped || stale || ctx->done >= ctx->count) {
@@ -1380,6 +1384,63 @@ void waveJob(void* user) {
         return;
     }
     if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) delete ctx;
+}
+
+// ---- follow-mode relocate (0.5.1) ----------------------------------------------------------------
+// Every second: fighters that drifted beyond 0.9x the radius are walked back to their faction anchor; ones beyond
+// 2x the radius are reclaimed (recruits released, owned peds despawned) and respawned on the new ring within budget.
+void relocatePass() {
+    const float r = float(g_radius);
+    std::vector<Fighter> doomed;
+    int missing[kSideCount] = {};
+    for (size_t i = 0; i < g_fighters.size();) {
+        Fighter& f = g_fighters[i];
+        if (!f.alive || f.despawned) {
+            ++i;
+            continue;
+        }
+        const float d = dist3(f.pos, g_zoneCentre);
+        if (d > r * 2.f) {
+            if (f.recruit) {
+                releaseRecruit(f, "left the zone");
+            } else {
+                doomed.push_back(f);
+                if (f.faction >= 0 && f.faction < kSideCount) ++missing[f.faction];
+            }
+            g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        if (d > r * 0.9f && !f.inVehicle && !f.animal && !f.aaRole) {
+            const KeroVec3 at = (f.faction >= 0 && f.faction < g_planCount) ? g_anchor[f.faction] : g_zoneCentre;
+            g_api->ped_go_to(g_api->context, f.h, at, 1.0f);
+        }
+        ++i;
+    }
+    if (!doomed.empty()) {
+        logf(KEROSENE_LOG_INFO, "relocate: reclaimed %d stranded fighter(s)", int(doomed.size()));
+        cleanupNow(doomed);
+    }
+    // Respawn replaces the reclaimed peds on the new ring, one wave job per faction, budget permitting.
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    int room = cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
+    for (int faction = 0; faction < g_planCount && room > 0; ++faction) {
+        int count = std::min(missing[faction], room);
+        if (count <= 0) continue;
+        KeroVec3 anchors[kMaxFactions];
+        for (int i = 0; i < kMaxFactions; ++i) anchors[i] = factionAnchor(i, g_zoneCentre);
+        WaveCtx* ctx = new WaveCtx;
+        ctx->faction = faction;
+        ctx->count = count;
+        ctx->modelOffset = g_waveIndex;
+        ctx->plan = g_plans[faction];
+        ctx->anchor = anchors[faction];
+        ctx->centre = g_zoneCentre;
+        for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
+        ctx->epoch = g_warEpoch.load();
+        g_waveIndex += count;
+        room -= count;
+        if (g_api->post_job(g_api->context, "Ped War: relocate", waveJob, ctx) != KEROSENE_OK) delete ctx;
+    }
 }
 
 struct CleanupCtx {
@@ -2559,33 +2620,66 @@ int transportCrewPending() {
     return n + std::max(0, g_trReserve.load());
 }
 
-void refreshTransportPlaces() {
+// 0.5.1: places are rescanned through post_job, only when the zone moved more than 0.5x the radius, and throttled.
+struct TransportPlacesCtx {
+    KeroVec3 centre{};
+};
+std::atomic<bool> g_trPlacesBusy{false};
+double g_trPlacesScanAt = -1e9;
+
+void refreshTransportPlacesJob(void* user) {
+    TransportPlacesCtx* ctx = static_cast<TransportPlacesCtx*>(user);
+    if (!ctx) return;
+    const KeroVec3 centre = ctx->centre;
+    delete ctx;
     if (!hasPlacesApi()) {
         g_trPlaces.valid = false;
+        g_trPlacesBusy = false;
         return;
     }
-    if (g_trPlaces.valid && dist3(g_trPlaces.centre, g_zoneCentre) <= 100.f) return;
-    g_trPlaces.centre = g_zoneCentre;
+    g_trPlaces.centre = centre;
     g_trPlaces.valid = true;
     g_trPlaces.airportCount = 0;
     g_trPlaces.stationCount = 0;
     g_trPlaces.marinaCount = 0;
-    if (!g_trDropWaves && !g_trPlaneWaves && !g_trTrainWaves && !g_trBoatWaves) return;
+    if (!g_trDropWaves && !g_trPlaneWaves && !g_trTrainWaves && !g_trBoatWaves) {
+        g_trPlacesBusy = false;
+        return;
+    }
     if (g_trPlaneWaves || g_trDropWaves) {
         for (KeroPlace& p : g_trPlaces.airports) p = KeroPlace{};
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_AIRPORT, g_zoneCentre, 600.f,
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_AIRPORT, centre, 600.f,
                                         g_trPlaces.airports, 8);
         g_trPlaces.airportCount = clampInt(n, 0, 8);
     }
     if (g_trTrainWaves) {
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_STATION, g_zoneCentre, 300.f,
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_STATION, centre, 300.f,
                                         g_trPlaces.stations, 8);
         g_trPlaces.stationCount = clampInt(n, 0, 8);
     }
     if (g_trBoatWaves) {
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_MARINA, g_zoneCentre, 400.f,
+        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_MARINA, centre, 400.f,
                                         g_trPlaces.marinas, 4);
         g_trPlaces.marinaCount = clampInt(n, 0, 4);
+    }
+    g_trPlacesBusy = false;
+}
+
+void maybeRefreshTransportPlaces() {
+    if (!hasPlacesApi()) {
+        g_trPlaces.valid = false;
+        return;
+    }
+    if (g_trPlacesBusy.load()) return;
+    if (g_trPlaces.valid && dist3(g_trPlaces.centre, g_zoneCentre) <= float(g_radius) * 0.5f) return;
+    if (g_elapsed - g_trPlacesScanAt < 2.0) return;  // throttle rescans
+    g_trPlacesScanAt = g_elapsed;
+    TransportPlacesCtx* ctx = new TransportPlacesCtx;
+    ctx->centre = g_zoneCentre;
+    g_trPlacesBusy = true;
+    if (g_api->post_job(g_api->context, "Ped War: transport places", refreshTransportPlacesJob, ctx) != KEROSENE_OK) {
+        g_trPlacesBusy = false;
+        delete ctx;
     }
 }
 
@@ -3121,7 +3215,6 @@ void updateCarWaves(double dt) {
     if (!g_carWaves) cars = 0;  // a transport-only wave brings no cars
 
     const int tier = factionTier();
-    refreshTransportPlaces();
     char trWhy[64] = "car";
     int trType = pickTransport(faction, tier, trWhy, sizeof trWhy);
     if (!g_carWaves && trType == TR_CAR) return;  // transports-only wave: nothing to send this time
@@ -3531,6 +3624,8 @@ void startWar() {
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
+    g_trPlaces.valid = false;   // rescan places for the new zone through the job on the first tick
+    g_trPlacesScanAt = -1e9;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
     for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
     for (int i = 0; i < kPursuitMemo; ++i) {
@@ -3599,11 +3694,10 @@ void startWar() {
         raw -= 2.f * kPi * std::floor(raw / (2.f * kPi));
         g_sectorAngle[i] = raw;
     }
-    for (int i = 0; i < g_planCount; ++i) {
-        g_anchor[i] = factionAnchor(i, g_zoneCentre);
+    for (int i = 0; i < kMaxFactions; ++i) g_anchor[i] = factionAnchor(i, g_zoneCentre);
+    for (int i = 0; i < g_planCount; ++i)
         logf(KEROSENE_LOG_INFO, "faction %d: sector %.0f deg, anchor %.0f m from zone", i,
              double(g_sectorAngle[i] * 180.f / kPi), double(dist3(g_anchor[i], g_zoneCentre)));
-    }
 
     applyRelations();
     applyPlayerRelations();
@@ -3844,6 +3938,7 @@ bool findPlayer(KeroHandle* out) {
         KeroPedInfoV1 info{};
         info.size = sizeof info;
         if (g_api->ped_info(g_api->context, list[i], &info) != KEROSENE_OK) continue;
+        if (info.alive != 1) continue;  // a corpse still nearby is not the player (crash guard)
         if (info.flags & KEROSENE_PEDFLAG_PLAYER) {
             *out = list[i];
             return true;
@@ -3943,6 +4038,7 @@ void freeSpawnSlot(const Fighter& f) {
 
 void pollFighters() {
     for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned) continue;  // never call ped_info on a ped we already know is dead
         KeroPedInfoV1 info{};
         info.size = sizeof info;
         const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
@@ -4000,6 +4096,7 @@ bool factionCentroid(int faction, KeroVec3& out) {
 }
 
 // Send half of a faction 60% of the way toward the nearest enemy faction's centroid, then fight the nearest enemy.
+float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 void pushFaction(int faction) {
     KeroVec3 own{};
     if (!factionCentroid(faction, own)) return;
@@ -4020,6 +4117,21 @@ void pushFaction(int faction) {
     if (!have) {
         if (faction < g_planCount) target = g_anchor[faction];
         else return;
+    }
+    // 0.5.1: blend the push target toward the faction anchor so pushes do not drag factions across the whole zone,
+    // and skip entirely when the faction is already engaged near its anchor.
+    if (faction >= 0 && faction < kMaxFactions) {
+        const KeroVec3& home = g_anchor[faction];
+        if (dist3(own, home) <= float(g_engageRange)) {
+            for (size_t i = 0; i < g_fighters.size(); ++i) {
+                const Fighter& f = g_fighters[i];
+                if (f.faction != faction || !f.alive || f.despawned) continue;
+                if (nearestEnemyDistance(f) <= float(g_engageRange)) return;  // already fighting at the anchor
+            }
+        }
+        target.x = target.x * 0.6f + home.x * 0.4f;
+        target.y = target.y * 0.6f + home.y * 0.4f;
+        target.z = target.z * 0.6f + home.z * 0.4f;
     }
     std::vector<size_t> members;
     for (size_t i = 0; i < g_fighters.size(); ++i)
@@ -4048,7 +4160,7 @@ void stalematePush() {
 }
 
 // ---- pursuit (0.2.3) ----------------------------------------------------------------------------
-float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr) {
+float nearestEnemyDistance(const Fighter& f, int* factionOut) {
     float best = 1e9f;
     int bf = -1;
     for (const Fighter& o : g_fighters) {
@@ -4312,7 +4424,7 @@ void updateWaves(double dt) {
     if (g_waveTimer < double(g_waveInterval)) return;
     g_waveTimer = 0.0;
 
-    const int alive = totalAlive();
+    const int alive = aliveWithin(1.5f);
     const int owned = ownedPedCount();  // live owned peds; dead ones are despawned a few seconds after death
     const int roomWave = g_effectiveMaxAlive - alive;
     const int roomTotal = g_effectiveCap - owned - carCrewPending();  // car crews still seated count too
@@ -4348,6 +4460,7 @@ void updateWaves(double dt) {
     ctx->modelOffset = g_waveIndex;
     ctx->plan = g_plans[faction];
     ctx->anchor = anchors[faction];
+    ctx->centre = centre;
     for (int i = 0; i < kMaxFactions; ++i) ctx->anchors[i] = anchors[i];
     ctx->epoch = g_warEpoch.load();
     g_waveIndex += count;
@@ -4578,7 +4691,7 @@ void tickWar(double dt) {
         KeroVec3 at{};
         if (g_api->player_pos(g_api->context, &at) == KEROSENE_OK) {
             g_zoneCentre = at;
-            for (int i = 0; i < g_planCount; ++i) g_anchor[i] = factionAnchor(i, g_zoneCentre);
+            for (int i = 0; i < kMaxFactions; ++i) g_anchor[i] = factionAnchor(i, g_zoneCentre);
         }
     }
 
@@ -4647,6 +4760,10 @@ void tickWar(double dt) {
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
         logf(KEROSENE_LOG_INFO, "recruits %d (law %d, gang %d)", recruitCount(), g_recruitsLaw, g_recruitsGang);
+        KeroVec3 playerAt{};
+        if (g_api->player_pos(g_api->context, &playerAt) == KEROSENE_OK)
+            logf(KEROSENE_LOG_INFO, "player at %.0f, %.0f, %.0f (%.0f m from zone)", double(playerAt.x),
+                 double(playerAt.y), double(playerAt.z), double(dist3(playerAt, g_zoneCentre)));
     }
 
     updateEscalation();
@@ -4675,6 +4792,8 @@ void tickWar(double dt) {
     if (g_stalemateTimer >= 1.0) {
         g_stalemateTimer = 0.0;
         releaseRecruitsBeyond(1.5f);
+        relocatePass();
+        maybeRefreshTransportPlaces();
         const float hp = totalHp();
         if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
             g_stalemateDeaths = g_deaths;
@@ -5196,7 +5315,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.0");
+    std::snprintf(out->version, sizeof out->version, "0.5.1");
     return KEROSENE_OK;
 }
 
