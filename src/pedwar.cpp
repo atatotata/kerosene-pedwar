@@ -23,6 +23,9 @@ constexpr int kSideCount = 6;
 constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
 constexpr float kPi = 3.14159265358979f;
 constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
+constexpr int kCoverCarCap = 4;             // empty cars kept as cover, counted apart from Max cars alive
+constexpr int kVehicleHardCap = 12;         // cars + aircraft + transports + jobs: KEROSENE_MAX_WORLD_VEHICLES
+constexpr int kMaxWeaponHashes = 16;        // per-hash give-failure memo, one war
 
 // ---- settings (saved by Kerosene) ---------------------------------------------------------------
 int g_intensity = 1;       // 0 Skirmish 4v4, 1 Brawl 8v8, 2 Warzone 12v12
@@ -45,7 +48,7 @@ int g_keepWanted = 1;      // clear wanted while the war runs if it was 0 at sta
 int g_blips = 0;           // faction blips on/off
 int g_spawnCover = 0;      // prefer spawn points with line-of-sight cover from the nearest enemy (0.2.2)
 int g_pursue = 0;          // auto-pursuit of enemies that spawn too far or go idle (0.2.3)
-int g_engageRange = 35;    // metres: stop chasing and fight inside this (20..80)
+int g_engageRange = 35;    // metres: stop chasing and fight inside this (20..120)
 int g_pursuitMode = 0;     // 0 squad (faction picks a target), 1 individual (each fighter its own)
 
 // Vehicle reinforcement settings (0.2, off by default).
@@ -288,8 +291,11 @@ constexpr double kCarSettleSeconds = 3.0;
 constexpr double kCarWatchSeconds = 1.0;
 constexpr double kCarStallSeconds = 3.0;
 constexpr double kCarWanderSeconds = 5.0;
-constexpr double kCarGiveUpSeconds = 35.0;
+constexpr double kCarGiveUpSeconds = 60.0;   // 0.4.1: only after 20 s with under 10 m of progress
 constexpr double kCarUnloadSeconds = 2.0;
+constexpr double kCarStageEvery = 10.0;      // re-stage at least this often
+constexpr double kCarStageMinGap = 2.0;      // never more than one stage order per car in this window
+constexpr float kCarGoalJump = 150.f;        // a goal that moved this far between checks is ignored
 
 enum CarState { CAR_SETTLE = 0, CAR_DRIVE, CAR_UNLOAD, CAR_EMPTY };
 
@@ -309,7 +315,8 @@ struct CarRun {
     bool wandering = false;
     bool planning = false;
     KeroVec3 target{};
-    KeroVec3 goal{};  // the reinforced faction's anchor: arrive and unload here, not at the zone centre
+    KeroVec3 goal{};  // the reinforced faction's live anchor: arrive and unload here, not at the zone centre
+    bool hasGoal = false;
     KeroVec3 pos{};
     float speed = 0.f;
     bool exists = true;
@@ -319,6 +326,13 @@ struct CarRun {
     int blip = 0;
     int emptySeq = 0;
     float spawnDist = 0.f;
+    // 0.4.1 staging/arrival bookkeeping.
+    int stageIndex = 0;
+    double lastStageAt = -1e9;
+    bool jumpLogged = false;      // "goal jump ignored" is logged once per car
+    float checkDist = 1e9f;       // best distance 20 s ago, for the 60 s give-up rule
+    double checkTime = 0.0;
+    double slowTimer = 0.0;       // stopped under 2 m/s within 80 m
     char model[32] = {};
 };
 
@@ -341,6 +355,7 @@ struct CarStageResult {
     unsigned epoch = 0;
     KeroHandle veh{};
     KeroVec3 target{};
+    bool staged = false;  // a road node at least 5 m closer than the car; false means drive straight at the goal
 };
 
 std::vector<CarRun> g_cars;
@@ -367,14 +382,15 @@ int g_carsSent = 0, g_carsArrived = 0, g_carsGaveUp = 0, g_carsUnloaded = 0;
 int g_carWavesSent = 0;
 int g_carStyle[kSideCount] = {};
 double g_carTimer = 0.0;
+double g_airTimer = 0.0;
 
 // ---- escalation state (0.3.0) -------------------------------------------------------------------
 // 32-bit joaat weapon hashes, one primary list per tier (T4 is the explosive list) plus a T0 sidearm pool.
 const uint32_t kTierWeapons[5][5] = {
-    {0x7F0243FEu, 0x5875B5DCu, 0xED6E6008u, 0x185AE7B8u, 0u},
-    {0xBCD8E602u, 0x5C8D3FBBu, 0xF802B279u, 0xF83634D3u, 0u},
-    {0xA13BCF8Eu, 0xE1697765u, 0xB4CEB6BDu, 0x298D4E30u, 0u},
-    {0xAA6E1BABu, 0x331E81BDu, 0xD1882243u, 0xBD56DB74u, 0xC5377222u},
+    {0x7F0243FEu, 0x5875B5DCu, 0xED6E6008u, 0xB6617F6Eu, 0u},
+    {0x23046C43u, 0xD61F5F2Du, 0x886950ECu, 0x47DA1DB2u, 0u},
+    {0xA13BCF8Eu, 0x298D4E30u, 0x88996B66u, 0xD25BA34Bu, 0u},
+    {0xA8E92E55u, 0xA1A410AFu, 0x534C170Au, 0x9A4E3D8Bu, 0xD1882243u},
     {0xFFE8A461u, 0x1FEF3CBDu, 0xBC1A27DBu, 0xC24E18BFu, 0x517AB3F0u},
 };
 const int kTierWeaponCount[5] = {4, 4, 4, 5, 5};
@@ -384,6 +400,21 @@ int g_escTierLogged = -1;             // last tier written to the log
 std::atomic<int> g_weaponOk{0}, g_weaponFailed{0};
 int g_escUpgrades = 0;                // living fighters re-armed by an upgrade this war
 bool g_rhinoSent = false;             // police rhino: at most one per war, T4 only
+
+// 0.4.1: per-hash give-failure memo. A hash that fails three times is blacklisted for the rest of the war.
+void logf(int level, const char* fmt, ...);  // defined below; worker jobs log weapon failures too
+void logLine(int level, const char* text);
+
+struct WeaponHashFail {
+    uint32_t hash = 0;
+    int failures = 0;
+    bool blacklisted = false;
+    bool reported = false;
+};
+WeaponHashFail g_weaponFails[kMaxWeaponHashes];
+int g_weaponFailUsed = 0;
+int g_weaponBlacklisted = 0;
+std::mutex g_weaponMutex;
 
 struct ArmItem {
     KeroHandle h{};
@@ -457,7 +488,7 @@ std::atomic<int> g_airJobs{0};
 std::atomic<int> g_airReserve{0};  // crew of air spawns in flight
 int g_airSerial = 0;
 int g_airSent = 0, g_airLost = 0, g_airRappelled = 0;
-bool g_airWaveToggle = false;  // every other car wave may carry an aircraft instead of a car
+int g_airWavesSent = 0;
 
 void refreshStartLabel();
 void stopWar(const char* reason);
@@ -688,23 +719,70 @@ int weaponTierFor(int type, int tier) {
 }
 
 // Worker fiber: a T0 sidearm plus the tier primary (T4: one in four gets an explosive, the rest a T3 heavy).
+// 0.4.1: gives are counted per hash; three failures blacklist that hash for the war and the ped falls back to
+// ped_arm_set for the tier. Kerosene's async give reports 3 while the item give is still running and 5 when it
+// is done, so neither counts as a hash failure.
+bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip) {
+    if (!hasGiveWeapon()) return false;
+    const int32_t rc = g_api->ped_give_weapon(g_api->context, ped, hash, ammo, equip);
+    std::lock_guard<std::mutex> lock(g_weaponMutex);
+    if (rc == KEROSENE_OK || rc == 3 /* still running */ || rc == 5 /* done */) {
+        ++g_weaponOk;
+        return true;
+    }
+    ++g_weaponFailed;
+    WeaponHashFail* slot = nullptr;
+    for (int i = 0; i < g_weaponFailUsed; ++i)
+        if (g_weaponFails[i].hash == hash) slot = &g_weaponFails[i];
+    if (!slot && g_weaponFailUsed < kMaxWeaponHashes) {
+        slot = &g_weaponFails[g_weaponFailUsed++];
+        slot->hash = hash;
+    }
+    if (slot) {
+        ++slot->failures;
+        if (slot->failures >= 3 && !slot->blacklisted) {
+            slot->blacklisted = true;
+            ++g_weaponBlacklisted;
+            if (!slot->reported) {
+                slot->reported = true;
+                logf(KEROSENE_LOG_WARNING, "weapon hash %08X: blacklisted after %d failed gives; using ped_arm_set",
+                     unsigned(hash), slot->failures);
+            }
+        }
+    }
+    return false;
+}
+
+bool weaponHashBlacklisted(uint32_t hash) {
+    std::lock_guard<std::mutex> lock(g_weaponMutex);
+    for (int i = 0; i < g_weaponFailUsed; ++i)
+        if (g_weaponFails[i].hash == hash) return g_weaponFails[i].blacklisted;
+    return false;
+}
+
+// First usable hash of a list, or 0 when every one is blacklisted.
+uint32_t pickWeapon(uint32_t const* list, int count) {
+    for (int i = 0; i < count; ++i)
+        if (!weaponHashBlacklisted(list[i])) return list[i];
+    return 0;
+}
+
 void giveWeaponsFor(KeroHandle ped, int type, int tier) {
     if (!hasGiveWeapon()) return;
-    const uint32_t sidearm = kTierWeapons[0][rnd() % 2u];
-    int32_t rc = g_api->ped_give_weapon(g_api->context, ped, sidearm, 60, 0);
-    if (rc == KEROSENE_OK) ++g_weaponOk; else ++g_weaponFailed;
+    bool any = false;
+    const uint32_t sidearm = pickWeapon(kTierWeapons[0], 2);
+    if (sidearm) any = weaponGiveAttempt(ped, sidearm, 60, 0) || any;
     uint32_t primary = 0;
     int ammo = 300;
     if (tier >= 4 && (rnd() % 4u) == 0) {
-        const int n = kTierWeaponCount[4];
-        primary = kTierWeapons[4][rnd() % unsigned(n)];
+        primary = pickWeapon(kTierWeapons[4], kTierWeaponCount[4]);
         ammo = 10;
     } else {
         const int t = tier >= 4 ? 3 : weaponTierFor(type, tier);
-        primary = kTierWeapons[t][rnd() % unsigned(kTierWeaponCount[t])];
+        primary = pickWeapon(kTierWeapons[t], kTierWeaponCount[t]);
     }
-    rc = g_api->ped_give_weapon(g_api->context, ped, primary, ammo, 1);
-    if (rc == KEROSENE_OK) ++g_weaponOk; else ++g_weaponFailed;
+    if (primary) any = weaponGiveAttempt(ped, primary, ammo, 1) || any;
+    if (!any) g_api->ped_arm_set(g_api->context, ped, armSetForTier(tier));
 }
 
 // Arms a fighter spawned on the worker fiber. Escalation on and the API present: tier loadout; escalation
@@ -1634,11 +1712,18 @@ void carStageJob(void* user) {
     r.epoch = ctx->epoch;
     r.veh = ctx->veh;
     r.target = ctx->centre;
+    // 0.4.1: stage 40-80 m toward the goal, but only accept a node that is at least 5 m closer to the goal than the
+    // car is. road_node_toward falls back to the nearest node, which can be behind the car; that would loop.
+    const float carDist = dist3(ctx->from, ctx->centre);
     float heading = 0.f;
-    if (dist3(ctx->from, ctx->centre) > ctx->radius * kCarArriveFactor &&
-        g_api->road_node_toward(g_api->context, ctx->from, ctx->centre, 40.f, 80.f, &r.target, &heading) ==
+    KeroVec3 node = ctx->centre;
+    if (carDist > 40.f &&
+        g_api->road_node_toward(g_api->context, ctx->from, ctx->centre, 40.f, 80.f, &node, &heading) ==
             KEROSENE_OK) {
-        if (dist3(r.target, ctx->centre) < ctx->radius * kCarArriveFactor) r.target = ctx->centre;
+        if (dist3(node, ctx->centre) <= carDist - 5.f) {
+            r.target = node;
+            r.staged = true;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(g_carMutex);
@@ -1654,6 +1739,7 @@ void issueCarDrive(CarRun& c, const KeroVec3& at) {
 
 void requestCarStage(CarRun& c) {
     if (!g_api || c.planning || !handleValid(c.veh)) return;
+    if (g_elapsed - c.lastStageAt < kCarStageMinGap) return;  // 0.4.1: at most one stage order per 2 s per car
     CarStageCtx* ctx = new CarStageCtx;
     ctx->epoch = g_warEpoch.load();
     ctx->veh = c.veh;
@@ -1661,6 +1747,7 @@ void requestCarStage(CarRun& c) {
     ctx->centre = c.goal;
     ctx->radius = float(g_radius);
     c.planning = true;
+    c.lastStageAt = g_elapsed;
     if (g_api->post_job(g_api->context, "Ped War: car stage", carStageJob, ctx) != KEROSENE_OK) {
         delete ctx;
         c.planning = false;
@@ -1794,11 +1881,35 @@ void drainCars() {
                 c.planning = false;
                 c.stageTimer = 0.0;
                 c.target = s.target;
+                ++c.stageIndex;
+                logf(KEROSENE_LOG_INFO, "car %d: stage %d -> %.0f m (goal %.0f m)", c.index, c.stageIndex,
+                     double(dist3(c.pos, c.target)), double(dist3(c.pos, c.goal)));
                 issueCarDrive(c, c.target);
                 break;
             }
         }
     }
+}
+
+bool factionCentroid(int faction, KeroVec3& out);
+
+// Keep a point inside the zone radius around the centre (0.4.1 car goal clamp).
+KeroVec3 clampToZone(const KeroVec3& p, float maxDist) {
+    const float dx = p.x - g_zoneCentre.x, dy = p.y - g_zoneCentre.y, dz = p.z - g_zoneCentre.z;
+    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (d <= maxDist || d < 0.001f) return p;
+    const float s = maxDist / d;
+    KeroVec3 o = p;
+    o.x = g_zoneCentre.x + dx * s;
+    o.y = g_zoneCentre.y + dy * s;
+    o.z = g_zoneCentre.z + dz * s;
+    return o;
+}
+
+// The car's arrival point: the live faction anchor, clamped to the zone radius from the centre.
+KeroVec3 carGoal(int faction) {
+    const int f = faction >= 0 && faction < kMaxFactions ? faction : 0;
+    return clampToZone(g_anchor[f], float(g_radius));
 }
 
 void carWatch(CarRun& c) {
@@ -1817,8 +1928,19 @@ void carWatch(CarRun& c) {
         ped.size = sizeof ped;
         c.driverOk = g_api->ped_info(g_api->context, info.driver, &ped) == KEROSENE_OK && ped.alive;
     }
-    const float dz = dist3(c.pos, g_zoneCentre);
-    if (dz < c.bestDist) c.bestDist = dz;
+    // 0.4.1: re-read the goal on every watch so follow mode moves the fight, but refuse a >150 m jump.
+    const KeroVec3 ng = carGoal(c.faction);
+    if (c.hasGoal && dist3(ng, c.goal) > kCarGoalJump) {
+        if (!c.jumpLogged) {
+            c.jumpLogged = true;
+            logf(KEROSENE_LOG_WARNING, "car %d: goal jump ignored", c.index);
+        }
+    } else {
+        c.goal = ng;
+        c.hasGoal = true;
+    }
+    const float dg = dist3(c.pos, c.goal);
+    if (dg < c.bestDist) c.bestDist = dg;
 }
 
 void endCarDrive(CarRun& c, bool arrived) {
@@ -1843,6 +1965,36 @@ void abandonCar(CarRun& c, const char* why) {
     c.emptySeq = ++g_carEmptySeq;
     c.watchTimer = 0.0;
     removeCarBlip(c);
+}
+
+// 0.4.1 vehicle accounting: empty "kept as cover" cars are budgeted apart from Max cars alive.
+int activeCarCount() {
+    int n = 0;
+    for (const CarRun& c : g_cars)
+        if (c.state != CAR_EMPTY) ++n;
+    return n;
+}
+
+int coverCarCount() {
+    int n = 0;
+    for (const CarRun& c : g_cars)
+        if (c.state == CAR_EMPTY) ++n;
+    return n;
+}
+
+bool retireOldestCover(const char* why) {
+    int oldest = -1;
+    int oldestSeq = 0;
+    for (size_t k = 0; k < g_cars.size(); ++k)
+        if (g_cars[k].state == CAR_EMPTY && (oldest < 0 || g_cars[k].emptySeq < oldestSeq)) {
+            oldest = int(k);
+            oldestSeq = g_cars[k].emptySeq;
+        }
+    if (oldest < 0) return false;
+    logf(KEROSENE_LOG_INFO, "car %d: despawned (%s)", g_cars[size_t(oldest)].index, why);
+    despawnCar(g_cars[size_t(oldest)], nullptr);
+    g_cars.erase(g_cars.begin() + oldest);
+    return true;
 }
 
 void updateCars(double dt) {
@@ -1900,49 +2052,30 @@ void updateCars(double dt) {
                     c.arriveLogTimer = 0.0;
                     logf(KEROSENE_LOG_INFO, "car %d: arrival %.0f m to goal", c.index, double(dgoal));
                 }
-                if (dgoal <= 12.f || (c.speed < 1.f && dgoal <= 30.f)) {
+                // 60 s give-up is conditional: only when the best distance improved under 10 m in the last 20 s.
+                if (c.driveTime - c.checkTime >= 20.0) {
+                    c.checkDist = c.bestDist;
+                    c.checkTime = c.driveTime;
+                }
+                // Arrival: 40 m from the anchor, 25 m from the friendly fighter centroid, or stopped within 80 m.
+                if (c.speed < 2.f && dgoal <= 80.f) c.slowTimer += kCarWatchSeconds;
+                else c.slowTimer = 0.0;
+                bool arrived = dgoal <= 40.f;
+                KeroVec3 cent{};
+                if (!arrived && factionCentroid(c.faction, cent) && dist3(c.pos, cent) <= 25.f) arrived = true;
+                if (!arrived && c.slowTimer >= 4.0) arrived = true;
+                if (arrived) {
                     endCarDrive(c, true);
                     ++i;
                     continue;
                 }
-                if (!c.wandering && c.speed < 1.f) {
-                    c.stallTimer += kCarWatchSeconds;
-                } else if (!c.wandering) {
-                    c.stallTimer = 0.0;
-                }
-                if (!c.wandering && c.stallTimer >= kCarStallSeconds) {
-                    c.stallTimer = 0.0;
-                    if (c.reissues < 2) {
-                        c.style = c.reissues + 1;
-                        ++c.reissues;
-                        logf(KEROSENE_LOG_INFO, "car %d: stalled, re-issue %s", c.index,
-                             c.style == 1 ? "rush" : "avoid");
-                        issueCarDrive(c, c.target);
-                    } else {
-                        c.wandering = true;
-                        c.wanderTimer = 0.0;
-                        g_api->vehicle_wander(g_api->context, c.veh, kCarSpeed, KEROSENE_DRIVE_NORMAL);
-                        logf(KEROSENE_LOG_INFO, "car %d: stalled again, wandering %.0f s", c.index,
-                             kCarWanderSeconds);
-                    }
-                }
-                if (c.driveTime >= kCarGiveUpSeconds) {
+                if (c.driveTime >= kCarGiveUpSeconds && (c.bestDist - c.checkDist) < 10.f) {
                     endCarDrive(c, false);
                     ++i;
                     continue;
                 }
-            }
-            if (c.state == CAR_DRIVE) {
-                if (c.wandering) {
-                    c.wanderTimer += dt;
-                    if (c.wanderTimer >= kCarWanderSeconds && !c.planning) {
-                        c.wandering = false;
-                        c.style = 0;
-                        c.stageTimer = 0.0;
-                        requestCarStage(c);
-                        issueCarDrive(c, c.target);  // keep rolling at the old stage until the next one arrives
-                    }
-                } else if (!c.planning && c.stageTimer >= 3.0 && dist3(c.pos, c.target) < 12.f) {
+                // 0.4.1: re-stage every 10 s or once the stage is reached; requestCarStage enforces the 2 s gap.
+                if (!c.planning && (c.stageTimer >= kCarStageEvery || dist3(c.pos, c.target) <= 15.f)) {
                     c.stageTimer = 0.0;
                     requestCarStage(c);
                 }
@@ -1961,7 +2094,7 @@ void updateCars(double dt) {
             ++i;
             continue;
         }
-        // CAR_EMPTY: cover until the war ends, unless the game removed it or we hold too many empty cars.
+        // CAR_EMPTY: cover until the war ends, but never more than kCoverCarCap of them.
         c.watchTimer += dt;
         if (c.watchTimer >= 5.0) {
             c.watchTimer = 0.0;
@@ -1973,22 +2106,7 @@ void updateCars(double dt) {
             }
         }
         bool dropped = false;
-        const int limit = std::min(g_maxCarsAlive, kCarHardLimit);
-        if (int(g_cars.size()) > limit) {
-            int oldest = -1;
-            int oldestSeq = 0;
-            for (size_t k = 0; k < g_cars.size(); ++k)
-                if (g_cars[k].state == CAR_EMPTY && (oldest < 0 || g_cars[k].emptySeq < oldestSeq)) {
-                    oldest = int(k);
-                    oldestSeq = g_cars[k].emptySeq;
-                }
-            if (oldest >= 0) {
-                logf(KEROSENE_LOG_INFO, "car %d: despawned (too many empty cars)", g_cars[size_t(oldest)].index);
-                despawnCar(g_cars[size_t(oldest)], nullptr);
-                g_cars.erase(g_cars.begin() + oldest);
-                dropped = true;
-            }
-        }
+        if (coverCarCount() > kCoverCarCap) dropped = retireOldestCover("cover cap");
         if (!dropped) ++i;
     }
 }
@@ -2963,9 +3081,18 @@ void updateCarWaves(double dt) {
 
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
     const int maxCars = std::min(g_maxCarsAlive, kCarHardLimit);
-    const int airAlive = int(g_aircraft.size()) + std::max(0, g_airJobs.load());
-    const int trActive = int(g_transports.size()) + std::max(0, g_trJobs.load());
-    const int slots = std::max(0, maxCars - int(g_cars.size()) - std::max(0, g_carJobs.load()) - airAlive - trActive);
+    // 0.4.1: Max cars alive counts non-empty cars only. Cover cars have their own cap, and every vehicle kind
+    // shares Kerosene's 12-vehicle world limit; when either bound is hit the oldest cover car makes room.
+    const int activeCars = activeCarCount() + std::max(0, g_carJobs.load());
+    const int coverCars = coverCarCount();
+    int totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
+                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+    if (coverCars >= kCoverCarCap) {
+        retireOldestCover("cover cap");
+        totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
+                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+    }
+    const int slots = std::max(0, maxCars - activeCars);
     const int room =
         cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
     int cars = std::min(g_carsPerWave, slots);
@@ -2982,25 +3109,23 @@ void updateCarWaves(double dt) {
              transportTypeActive(trType) >= 1 ? "one is already active" : "no slot or room");
         trType = TR_CAR;
     }
-    const int airType = g_plans[faction].type;
-    const bool airTierOk = airType == FT_LAW ? tier >= 3 : tier >= 4;
-    const int airSlots = clampInt(g_escMaxAir, 1, 2) - int(g_aircraft.size()) - std::max(0, g_airJobs.load());
-    g_airWaveToggle = !g_airWaveToggle;
-    const bool wantAir = g_escAircraft && g_escalation && hasAircraft() && airTierOk && airSlots > 0 &&
-                         room >= kAirCrewWanted && slots > 0 && g_airWaveToggle;
-    if (wantAir && cars > 0) --cars;  // the aircraft takes one car's place
-    if (trType != TR_CAR && cars > 0) --cars;  // a transport takes one car's place too
-    if (cars <= 0 && !wantAir && trType == TR_CAR) {
-        if (slots <= 0) logLine(KEROSENE_LOG_INFO, "car wave skipped: the vehicle limit is reached");
-        else logLine(KEROSENE_LOG_INFO, "car wave skipped: the ped cap leaves no room");
+    if (totalVeh >= kVehicleHardCap) retireOldestCover("vehicle limit 12/12");
+    if (trType != TR_CAR && cars > 0) --cars;  // a transport takes one car's place
+    if (cars <= 0 && trType == TR_CAR) {
+        if (totalVeh >= kVehicleHardCap)
+            logf(KEROSENE_LOG_INFO, "car wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
+        else if (slots <= 0)
+            logf(KEROSENE_LOG_INFO, "car wave skipped: max cars alive (%d/%d)", activeCars, maxCars);
+        else
+            logf(KEROSENE_LOG_INFO, "car wave skipped: ped budget (%d/%d)", ownedPedCount(), cap);
         return;
     }
 
     ++g_carWavesSent;
     char trText[48] = {};
     if (trType != TR_CAR) std::snprintf(trText, sizeof trText, " + 1 %s", transportName(trType));
-    logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s)%s%s for faction %d, tier %d", g_carWavesSent, cars,
-         wantAir ? " + 1 aircraft" : "", trText, faction, tier);
+    logf(KEROSENE_LOG_INFO, "car wave %d: %d car(s)%s for faction %d, tier %d", g_carWavesSent, cars, trText,
+         faction, tier);
 
     if (trType != TR_CAR) {
         const bool airTransport = trType == TR_DROP || trType == TR_LAND;
@@ -3046,36 +3171,6 @@ void updateCarWaves(double dt) {
         }
     }
 
-    if (wantAir) {
-        AirSpawnCtx* ctx = new AirSpawnCtx;
-        ctx->epoch = g_warEpoch.load();
-        ctx->faction = faction;
-        ctx->type = airType;
-        const bool law = airType == FT_LAW;
-        const char* const* models = law ? kPoliceAirModels : kGangAirModels;
-        const int modelCount = law ? int(sizeof kPoliceAirModels / sizeof kPoliceAirModels[0])
-                                   : int(sizeof kGangAirModels / sizeof kGangAirModels[0]);
-        const char* name = models[g_airSent % std::max(1, modelCount)];
-        ctx->model = modelKey(name);
-        std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
-        const float angle = (faction >= 0 && faction < kMaxFactions) ? g_sectorAngle[faction] : rndAngle();
-        const float dist = kAirSpawnMin + float(rnd() % 101u);  // 150-250 m
-        ctx->at.x = g_zoneCentre.x + std::cos(angle) * dist;
-        ctx->at.y = g_zoneCentre.y + std::sin(angle) * dist;
-        ctx->at.z = kAirSpawnAlt;
-        ctx->heading = angle + kPi;
-        ctx->spawnDist = dist;
-        ctx->home = (faction >= 0 && faction < g_planCount) ? g_anchor[faction] : g_zoneCentre;
-        g_airJobs.fetch_add(1);
-        g_airReserve.fetch_add(kAirCrewWanted);
-        if (g_api->post_job(g_api->context, "Ped War: air wave", airSpawnJob, ctx) != KEROSENE_OK) {
-            g_airJobs.fetch_sub(1);
-            g_airReserve.fetch_sub(kAirCrewWanted);
-            delete ctx;
-            logLine(KEROSENE_LOG_WARNING, "air job not queued.");
-        }
-    }
-
     for (int i = 0; i < cars; ++i) {
         // Police cruisers only reinforce a law faction's wave; a gang faction always gets gang cars.
         const bool police = g_policeCars && g_plans[faction].type == FT_LAW && i == 0;
@@ -3114,6 +3209,82 @@ void updateCarWaves(double dt) {
             delete ctx;
             logLine(KEROSENE_LOG_WARNING, "car job not queued.");
         }
+    }
+}
+
+// 0.4.1: aircraft run on their own timer (the car-wave interval, offset by half an interval), their own slot vs
+// Max aircraft, and the ped budget. They no longer piggyback on a car wave, so a car skip cannot starve them.
+void updateAirWaves(double dt) {
+    if (!g_escAircraft || !g_escalation || !hasAircraft()) return;
+    g_airTimer += dt;
+    if (g_airTimer < double(g_carInterval)) return;
+    g_airTimer = 0.0;
+
+    const int tier = factionTier();
+    if (tier < 3) {
+        logLine(KEROSENE_LOG_INFO, "air wave skipped: escalation tier below 3");
+        return;
+    }
+    const int maxAir = clampInt(g_escMaxAir, 1, 2);
+    const int airActive = int(g_aircraft.size()) + std::max(0, g_airJobs.load());
+    if (airActive >= maxAir) {
+        logf(KEROSENE_LOG_INFO, "air wave skipped: aircraft slots full (%d/%d)", airActive, maxAir);
+        return;
+    }
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    const int room =
+        cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
+    if (room < kAirCrewWanted) {
+        logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d)", ownedPedCount(), cap);
+        return;
+    }
+    int totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
+                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+    if (totalVeh >= kVehicleHardCap && !retireOldestCover("vehicle limit 12/12")) {
+        logf(KEROSENE_LOG_INFO, "air wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
+        return;
+    }
+
+    // The aircraft reinforces the faction with the fewest fighters alive, like the car waves do.
+    int faction = 0;
+    int fewest = factionAlive(0);
+    for (int i = 1; i < g_planCount; ++i) {
+        const int n = factionAlive(i);
+        if (n < fewest) {
+            fewest = n;
+            faction = i;
+        }
+    }
+    const int airType = g_plans[faction].type;
+    const bool law = airType == FT_LAW;
+    const char* const* models = law ? kPoliceAirModels : kGangAirModels;
+    const int modelCount =
+        law ? int(sizeof kPoliceAirModels / sizeof kPoliceAirModels[0]) : int(sizeof kGangAirModels / sizeof kGangAirModels[0]);
+    const char* name = models[g_airSent % std::max(1, modelCount)];
+
+    AirSpawnCtx* ctx = new AirSpawnCtx;
+    ctx->epoch = g_warEpoch.load();
+    ctx->faction = faction;
+    ctx->type = airType;
+    ctx->model = modelKey(name);
+    std::snprintf(ctx->modelName, sizeof ctx->modelName, "%s", name);
+    const float angle = (faction >= 0 && faction < kMaxFactions) ? g_sectorAngle[faction] : rndAngle();
+    const float dist = kAirSpawnMin + float(rnd() % 101u);  // 150-250 m
+    ctx->at.x = g_zoneCentre.x + std::cos(angle) * dist;
+    ctx->at.y = g_zoneCentre.y + std::sin(angle) * dist;
+    ctx->at.z = kAirSpawnAlt;
+    ctx->heading = angle + kPi;
+    ctx->spawnDist = dist;
+    ctx->home = (faction >= 0 && faction < g_planCount) ? g_anchor[faction] : g_zoneCentre;
+    ++g_airWavesSent;
+    logf(KEROSENE_LOG_INFO, "air wave %d: %s for faction %d, tier %d", g_airWavesSent, name, faction, tier);
+    g_airJobs.fetch_add(1);
+    g_airReserve.fetch_add(kAirCrewWanted);
+    if (g_api->post_job(g_api->context, "Ped War: air wave", airSpawnJob, ctx) != KEROSENE_OK) {
+        g_airJobs.fetch_sub(1);
+        g_airReserve.fetch_sub(kAirCrewWanted);
+        delete ctx;
+        logLine(KEROSENE_LOG_WARNING, "air job not queued.");
     }
 }
 
@@ -3225,10 +3396,17 @@ void startWar() {
     g_escUpgrades = 0;
     g_weaponOk = 0;
     g_weaponFailed = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_weaponMutex);
+        for (int i = 0; i < g_weaponFailUsed; ++i) g_weaponFails[i] = WeaponHashFail{};
+        g_weaponFailUsed = 0;
+        g_weaponBlacklisted = 0;
+    }
     g_airSent = g_airLost = g_airRappelled = 0;
     g_airJobs = 0;
     g_airReserve = 0;
-    g_airWaveToggle = false;
+    g_airTimer = double(g_carInterval) * 0.5;
+    g_airWavesSent = 0;
     g_rhinoSent = false;
     // Transport reinforcement bookkeeping per war; the places cache refreshes on the first wave.
     g_trSent[0] = g_trSent[1] = g_trSent[2] = g_trSent[3] = g_trSent[4] = 0;
@@ -3473,6 +3651,17 @@ void stopWar(const char* reason) {
     if (g_escalation)
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, weapon gives %d ok/%d failed", maxTier,
              upgrades, weaponOk, weaponFailed);
+    // 0.4.1: report every hash that failed a give once per war, and what was blacklisted.
+    {
+        std::lock_guard<std::mutex> lock(g_weaponMutex);
+        for (int i = 0; i < g_weaponFailUsed; ++i)
+            if (g_weaponFails[i].failures > 0)
+                logf(KEROSENE_LOG_INFO, "weapon hash %08X: %d failed give(s)%s", unsigned(g_weaponFails[i].hash),
+                     g_weaponFails[i].failures, g_weaponFails[i].blacklisted ? ", blacklisted" : "");
+    }
+    if (g_weaponBlacklisted > 0)
+        logf(KEROSENE_LOG_INFO, "weapon hashes blacklisted: %d (ped_arm_set fallback for the rest of the war)",
+             g_weaponBlacklisted);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -4117,6 +4306,7 @@ void tickWar(double dt) {
     pumpArmQueue();
     updateWaves(dt);
     updateCarWaves(dt);
+    updateAirWaves(dt);
     updateCars(dt);
     updateAircraft(dt);
     updateTransports(dt);
@@ -4297,7 +4487,7 @@ void KEROSENE_CALL onEscAircraft(void*, int32_t value) { g_escAircraft = value ?
 void KEROSENE_CALL onEscMaxAir(void*, int32_t value) { g_escMaxAir = clampInt(value, 1, 2); }
 void KEROSENE_CALL onEscAirMode(void*, int32_t value) { g_escAirMode = clampInt(value, 0, 1); }
 void KEROSENE_CALL onPursue(void*, int32_t value) { g_pursue = value ? 1 : 0; }
-void KEROSENE_CALL onEngageRange(void*, int32_t value) { g_engageRange = clampInt(value, 20, 80); }
+void KEROSENE_CALL onEngageRange(void*, int32_t value) { g_engageRange = clampInt(value, 20, 120); }
 void KEROSENE_CALL onPursuitMode(void*, int32_t value) { g_pursuitMode = clampInt(value, 0, 1); }
 void KEROSENE_CALL onRole(void*, int32_t value) {
     g_role = clampInt(value, 0, 2);
@@ -4396,8 +4586,8 @@ void buildMenus() {
                                    "Move out-of-range or idle fighters toward the enemy so distant factions engage.",
                                    g_pursue, onPursue, nullptr));
         saveItem(g_api->add_int(ctx, g_combatMenu, "Engage range",
-                                "Pursuit stops and the fighter fights at this distance (20-80 m).", g_engageRange, 20,
-                                80, 5, "%d m", onEngageRange, nullptr));
+                                "Pursuit stops and the fighter fights at this distance (20-120 m).", g_engageRange, 20,
+                                120, 5, "%d m", onEngageRange, nullptr));
         saveItem(g_api->add_list(ctx, g_combatMenu, "Pursuit",
                                  "Squad: the faction picks a target. Individual: each fighter chases its own.",
                                  kPursuitOptions, 2, g_pursuitMode, onPursuitMode, nullptr));
@@ -4543,7 +4733,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
         return KEROSENE_UNSUPPORTED_ABI;
 
     g_radius = clampInt(g_radius, 50, 300);
-    g_engageRange = clampInt(g_engageRange, 20, 80);
+    g_engageRange = clampInt(g_engageRange, 20, 120);
     g_maxTotal = clampInt(g_maxTotal, 8, 48);
     g_escStepMin = clampInt(g_escStepMin, 1, 10);
     g_escMaxTier = clampInt(g_escMaxTier, 1, 4);
@@ -4642,7 +4832,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.4.0");
+    std::snprintf(out->version, sizeof out->version, "0.4.1");
     return KEROSENE_OK;
 }
 

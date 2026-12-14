@@ -5,6 +5,37 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [0.4.1] - 2026-12-14
+
+Re-implemented after the original 0.4.1 source was lost; built from the 0.4.0 tree
+plus the surviving installed binary's behaviour.
+
+### Added
+
+- Vehicle accounting separates **kept-as-cover** empty cars from Max cars alive:
+  cover cars have their own cap of 4, and when it or the shared 12-vehicle limit
+  is hit the oldest cover car is despawned and logged.
+- Car goal staging: the goal is the live faction anchor (clamped to the zone
+  radius), approached 40-80 m at a time through `road_node_toward`, with a 2 s
+  minimum between stage orders and a 10 s re-stage. Logs `car N: stage k -> d m
+  (goal g m)`.
+- Aircraft waves on their own timer (car interval, offset by half), with their
+  own slot vs Max aircraft, gated to escalation tier 3.
+- Per-hash weapon give-failure memo: three failures blacklist a hash for the war,
+  report it once, and fall back to `ped_arm_set`.
+- Re-vendored `include/kerosene_addon.h` from `feature/world-api-0.12` @ `ef8cf3d`
+  (adds `ped_adopt`/`ped_release`).
+
+### Changed
+
+- Engage range now reaches 120 m.
+- Wave skip logs split `vehicle limit (n/12)` from `ped budget (owned/cap)`.
+- Car arrival: 40 m from the anchor, 25 m from the friendly centroid, or stopped
+  under 2 m/s for 4 s within 80 m. Give-up at 60 s only when the best distance
+  improved under 10 m in 20 s. Goal jumps over 150 m are ignored once per car.
+- Weapon tier tables replaced the 11 hashes that never gave (baseball bat and the
+  T1/T2/T3 SMG, shotgun and sniper entries).
+
 ## [0.4.0] - 2026-12-12
 
 ### Added

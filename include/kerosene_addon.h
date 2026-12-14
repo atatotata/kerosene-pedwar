@@ -214,11 +214,14 @@ typedef struct KeroPlace {
     char name[48];
 } KeroPlace;
 
-/* The kind values places_near takes (order and values match the shipped Ped War 0.4.0 header). */
+/* The kind values places_near takes (fixed for addons: check KEROSENE_API_HAS before using the call). */
 enum { KEROSENE_PLACE_AIRPORT = 0, KEROSENE_PLACE_MARINA = 1, KEROSENE_PLACE_HELIPAD = 2,
        KEROSENE_PLACE_STATION = 3 };
 
 enum { KEROSENE_DRIVE_NORMAL = 786603, KEROSENE_DRIVE_RUSH = 1074528293, KEROSENE_DRIVE_AVOID = 6 };
+
+/* Flags for ped_adopt. KEROSENE_ADOPT_MISSION marks the ped as a mission entity while you hold it. */
+enum { KEROSENE_ADOPT_MISSION = 1 };
 
 /* Per-addon world limits. A call over one returns KEROSENE_LIMIT. */
 enum { KEROSENE_MAX_WORLD_PEDS = 48, KEROSENE_MAX_WORLD_VEHICLES = 12,
@@ -487,6 +490,18 @@ typedef struct KeroseneApiV1 {
                                               uint32_t flags, KeroHandle* out_train, KeroHandle* out_peds,
                                               uint32_t peds_cap);
     int32_t(KEROSENE_CALL* train_speed)(void* ctx, KeroHandle train, float speed);  /* cruise + current; 0 stops */
+
+    /* ---- World API adoption (ABI 1.2, still minor 2): an ambient ped you did not spawn. ---- */
+    /* Adopts a ped that already exists: alive, not the player, in no player group, no bodyguard, owned by no addon.
+     * flags is KEROSENE_ADOPT_MISSION or 0. It records the ped's group and mission state and puts it in your owned
+     * list, so every owned-ped call works on it; it counts toward the 48-ped cap (KEROSENE_LIMIT when full). Returns
+     * KEROSENE_OK, KEROSENE_BAD_HANDLE for a ped that is gone, dead, the player's or another addon's, KEROSENE_BAD_ARG
+     * for the player's group or a bodyguard. despawn refuses an adopted ped; release it instead. */
+    int32_t(KEROSENE_CALL* ped_adopt)(void* ctx, KeroHandle ped, uint32_t flags);
+    /* Gives an adopted ped back: its group and tasks are restored, a mission entity you made is no longer needed, and
+     * it leaves your owned list. Kerosene never deletes an adopted ped, not even when your addon stops or reloads.
+     * KEROSENE_BAD_HANDLE when the ped is not one you adopted. */
+    int32_t(KEROSENE_CALL* ped_release)(void* ctx, KeroHandle ped);
 } KeroseneApiV1;
 
 /* Modes for air_task. */
