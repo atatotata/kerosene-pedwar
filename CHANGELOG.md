@@ -5,6 +5,36 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [0.5.0] - 2026-12-14
+
+Re-implemented after the original 0.5.0 source was lost.
+
+### Added
+
+- **Ambient recruits** (core, on during a war): every 2 s nearby gang and law peds in the
+  recruit radius are adopted with `ped_adopt(KEROSENE_ADOPT_MISSION)`, put on the matching
+  faction side and armed if unarmed. Law joins the war's police faction, gangs join the
+  faction whose models match. Recruits count toward the ped budget (one wave is always kept
+  in reserve) and are released with `ped_release` on every stop path, on death, and when
+  they leave 1.5x the zone. Without `ped_adopt` the addon falls back to
+  `ped_set_side` + `ped_fight` and restores the side on stop.
+- Factions page: **Ambient recruits** (0-24, default 12) and **Recruit radius**
+  (50-300 m, default = zone radius).
+- **Anti-air for gangs**: an air-wave aircraft inside 300 m (kept to 400 m) draws the
+  nearest two (three at tier 3) gunners, armed with `86F4CC1D` then `FFE8A461` (Heavy set
+  fallback), fighting the pilot and refreshing every 3 s. Escalation toggle
+  **Anti-air (gangs)**, default on.
+- Telemetry: `recruits a (law l, gang g)` and `aa gunners n, aircraft downed d`, with war
+  summaries.
+
+### Changed
+
+- Pursuit re-targets every 3.5 s and counts a failure only when the target did not close
+  5 m in 8 s; engaged fighters accrue no failures, and anti-air gunners and in-vehicle
+  fighters are excluded.
+- Weapon tier tables use the replacement hashes (baseball bat `B6617F6E`, T1 SMG/shotgun
+  set, T2 `88996B66`/`D25BA34B`, T3 `A8E92E55`/`A1A410AF`/`534C170A`/`9A4E3D8B`).
+
 ## [0.4.1] - 2026-12-14
 
 Re-implemented after the original 0.4.1 source was lost; built from the 0.4.0 tree

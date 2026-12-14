@@ -68,6 +68,12 @@ int g_escUpgrade = 1;      // re-arm living fighters when the tier rises
 int g_escAircraft = 0;     // send aircraft on every other car wave
 int g_escMaxAir = 1;       // 1..2 aircraft at once
 int g_escAirMode = 0;      // 0 Circle & shoot, 1 Land & rappel
+int g_aaGangs = 1;         // 0.5.0: non-law factions put gunners on incoming aircraft
+
+// Ambient recruits (0.5.0, core): adopt nearby gang/law peds into the war. 0 turns it off; the cap is the only
+// off switch otherwise. A radius of 0 follows the zone radius.
+int g_ambientRecruits = 12;  // 0..24
+int g_recruitRadius = 0;     // 50..300; 0 = zone radius
 
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
@@ -178,6 +184,12 @@ struct Fighter {
     double lastActivity = 0.0; // last HP drop or nearby death: 8 s idle detection for pursuit (0.2.3)
     bool pursuing = false;     // ordered to close the distance this pursuit tick; stalemate push skips these
     int spawnPosIndex = -1;    // slot in g_usedSpawnPositions, so a dead ped's old point stops blocking a spawn
+    // 0.5.0 ambient recruits: adopted peds we did not spawn.
+    bool recruit = false;
+    bool adopted = false;     // ped_adopt succeeded
+    uint32_t homeSide = 0;    // restored on release in the no-adopt fallback
+    uint64_t model = 0;
+    bool aaRole = false;      // 0.5.0: assigned to a non-law anti-air crew
 };
 
 std::vector<Fighter> g_fighters;
@@ -210,6 +222,14 @@ bool g_havePlayer = false;
 
 double g_pollTimer = 0.0, g_retargetTimer = 0.0, g_animalTimer = 0.0, g_wantedTimer = 0.0;
 double g_waveTimer = 0.0, g_stalemateTimer = 0.0, g_zoneTimer = 0.0;
+// 0.5.0 ambient recruit state (functions live near tickWar).
+int g_recruitsAdopted = 0, g_recruitsReleased = 0, g_recruitsDied = 0;
+int g_recruitsLaw = 0, g_recruitsGang = 0;
+double g_recruitTimer = 0.0, g_recruitLogTimer = -1e9;
+bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false;
+void releaseRecruit(Fighter& f, const char* why);
+void releaseAllRecruits(const char* why);
+void releaseRecruitsBeyond(float factor);
 int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
 double g_lastDeathTime = 0.0;
@@ -241,9 +261,9 @@ bool g_coverHintLogged = false;
 // starting faction rotates so no faction starves the budget.
 constexpr int kPursuitMemo = 16;
 constexpr int kPursuitBudget = 12;       // ped_go_to + ped_fight orders per tick per war
-constexpr double kPursuitReissue = 3.0;  // re-issue a chase order this often while still far
-constexpr double kPursuitStall = 6.0;    // failure check window
-constexpr float kPursuitProgress = 3.0f; // metres of closing that counts as progress in that window
+constexpr double kPursuitReissue = 3.5;  // 0.5.0: re-issue a chase order this often while still far
+constexpr double kPursuitStall = 8.0;    // failure check window
+constexpr float kPursuitProgress = 5.0f; // metres of closing that counts as progress in that window
 constexpr double kPursuitBurst = 15.0;   // failures within this window are one burst
 constexpr double kPursuitDecay = 60.0;   // a target retried this long after a cooldown starts fresh
 constexpr double kPursuitIdle = 8.0;     // no HP drop / nearby death this long: idle
@@ -702,6 +722,7 @@ bool hasCars() {
            KEROSENE_API_HAS(g_api, despawn);
 }
 bool hasGiveWeapon() { return g_api && KEROSENE_API_HAS(g_api, ped_give_weapon); }
+bool hasAdopt() { return g_api && KEROSENE_API_HAS(g_api, ped_adopt) && KEROSENE_API_HAS(g_api, ped_release); }
 bool hasAircraft() {
     return g_api && KEROSENE_API_HAS(g_api, spawn_air_crew) && KEROSENE_API_HAS(g_api, air_task) &&
            KEROSENE_API_HAS(g_api, ped_rappel) && KEROSENE_API_HAS(g_api, entity_height_above_ground);
@@ -3288,6 +3309,130 @@ void updateAirWaves(double dt) {
     }
 }
 
+// ---- anti-air (0.5.0) ---------------------------------------------------------------------------
+// Non-law factions put their nearest two (three at tier 3+) gunners on an incoming air-wave aircraft.
+constexpr float kAaTrigger = 300.f;
+constexpr float kAaKeep = 400.f;
+struct AaCrew {
+    int airIndex = -1;
+    KeroHandle gunners[3] = {};
+    int gunnerCount = 0;
+};
+AaCrew g_aa[kMaxFactions];
+int g_aaGunners = 0, g_aaDowned = 0;
+double g_aaTimer = 0.0;
+
+struct AaArmCtx {
+    std::vector<KeroHandle> peds;
+};
+
+// Rocket launcher first, then the other launcher, then the Heavy set: ped_give_weapon is worker-fiber only.
+void aaArmJob(void* user) {
+    AaArmCtx* ctx = static_cast<AaArmCtx*>(user);
+    if (!ctx) return;
+    for (const KeroHandle& h : ctx->peds) {
+        if (!g_live || !g_api || !handleValid(h)) continue;
+        bool ok = hasGiveWeapon() && weaponGiveAttempt(h, 0x86F4CC1D, 20, 1);
+        if (!ok) ok = hasGiveWeapon() && weaponGiveAttempt(h, 0xFFE8A461, 20, 1);
+        if (!ok) g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout
+    }
+    delete ctx;
+}
+
+void clearAaRoles() {
+    for (Fighter& f : g_fighters)
+        if (f.aaRole) f.aaRole = false;
+    for (int i = 0; i < kMaxFactions; ++i) g_aa[i] = AaCrew{};
+    g_aaGunners = 0;
+}
+
+void updateAntiAir() {
+    if (!g_warActive || !g_aaGangs || !g_escalation || !hasWorld(g_api)) {
+        clearAaRoles();
+        return;
+    }
+    int liveGunners = 0;
+    for (int faction = 0; faction < g_planCount; ++faction) {
+        AaCrew& crew = g_aa[faction];
+        if (g_plans[faction].type == FT_LAW) {
+            crew = AaCrew{};
+            continue;
+        }
+        // Keep the current aircraft while it is alive and within the keep radius; otherwise pick a new one.
+        const AircraftRun* air = nullptr;
+        for (const AircraftRun& a : g_aircraft) {
+            if (!a.exists) continue;
+            if (a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep) air = &a;
+        }
+        if (!air)
+            for (const AircraftRun& a : g_aircraft) {
+                if (!a.exists || !areEnemies(faction, a.faction)) continue;
+                if (dist3(a.pos, g_zoneCentre) > kAaTrigger) continue;
+                air = &a;
+                break;
+            }
+        if (!air) {
+            if (crew.airIndex >= 0) {
+                ++g_aaDowned;
+                logf(KEROSENE_LOG_INFO, "air %d lost (shot down)", crew.airIndex);
+                for (Fighter& f : g_fighters)
+                    if (f.aaRole && f.faction == faction) f.aaRole = false;
+            }
+            crew = AaCrew{};
+            continue;
+        }
+        const int wanted = factionTier() >= 3 ? 3 : 2;
+        if (crew.airIndex != air->index || crew.gunnerCount < wanted) {
+            crew.airIndex = air->index;
+            crew.gunnerCount = 0;
+            size_t picked[3] = {size_t(-1), size_t(-1), size_t(-1)};
+            float best[3] = {1e9f, 1e9f, 1e9f};
+            for (size_t i = 0; i < g_fighters.size(); ++i) {
+                const Fighter& f = g_fighters[i];
+                if (!f.alive || f.despawned || f.faction != faction || f.inVehicle || f.animal) continue;
+                const float d = dist3(f.pos, air->pos);
+                for (int slot = 0; slot < wanted; ++slot)
+                    if (d < best[slot]) {
+                        for (int m = wanted - 1; m > slot; --m) {
+                            best[m] = best[m - 1];
+                            picked[m] = picked[m - 1];
+                        }
+                        best[slot] = d;
+                        picked[slot] = i;
+                        break;
+                    }
+            }
+            AaArmCtx* arm = new AaArmCtx;
+            for (int k = 0; k < wanted; ++k) {
+                if (picked[k] == size_t(-1)) continue;
+                Fighter& f = g_fighters[picked[k]];
+                f.aaRole = true;
+                crew.gunners[crew.gunnerCount++] = f.h;
+                arm->peds.push_back(f.h);
+            }
+            if (!arm->peds.empty()) {
+                if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK)
+                    delete arm;
+            } else {
+                delete arm;
+                crew = AaCrew{};
+                continue;
+            }
+            logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
+                 air->index);
+        }
+        // Refresh the fight order every 3 s: the pilot first, the vehicle if the pilot handle is gone.
+        const KeroHandle pilot = air->crewCount > 0 ? air->crew[0] : KeroHandle{};
+        for (int k = 0; k < crew.gunnerCount; ++k) {
+            if (!handleValid(crew.gunners[k])) continue;
+            const KeroHandle target = handleValid(pilot) ? pilot : air->veh;
+            if (handleValid(target)) g_api->ped_fight(g_api->context, crew.gunners[k], target);
+        }
+        liveGunners += crew.gunnerCount;
+    }
+    g_aaGunners = liveGunners;
+}
+
 void startWar() {
     if (!g_world) return;
     // A start while one runs is a restart: tear the old war (and its in-flight spawns and cars) down first.
@@ -3376,6 +3521,16 @@ void startWar() {
     g_carWavesSent = 0;
     g_carTimer = 0.0;
     g_carLimitHit = false;
+    // 0.5.0 ambient recruits are per war too.
+    g_recruitsAdopted = g_recruitsReleased = g_recruitsDied = 0;
+    g_recruitsLaw = g_recruitsGang = 0;
+    g_recruitTimer = 0.0;
+    g_recruitLogTimer = -1e9;
+    g_recruitBudgetLogged = false;
+    g_recruitLimitedLogged = false;
+    clearAaRoles();
+    g_aaTimer = 0.0;
+    g_aaDowned = 0;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
     for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
     for (int i = 0; i < kPursuitMemo; ++i) {
@@ -3584,12 +3739,17 @@ void stopWar(const char* reason) {
     const int maxTier = g_escTierLogged;
     const int upgrades = g_escUpgrades;
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
+    const int recruitsAdopted = g_recruitsAdopted, recruitsReleased = g_recruitsReleased;
+    const int recruitsDied = g_recruitsDied;
+    const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
 
     g_warActive = false;
     g_cancelSpawn = true;
     ++g_warEpoch;
     const int sidesReset = resetPlayerRelations();
     refreshStartLabel();
+    clearAaRoles();
+    releaseAllRecruits("war stopped");  // adopted peds go back to the game, never despawned
 
     int blips = 0;
     for (Fighter& f : g_fighters) {
@@ -3662,6 +3822,9 @@ void stopWar(const char* reason) {
     if (g_weaponBlacklisted > 0)
         logf(KEROSENE_LOG_INFO, "weapon hashes blacklisted: %d (ped_arm_set fallback for the rest of the war)",
              g_weaponBlacklisted);
+    logf(KEROSENE_LOG_INFO, "recruits adopted %d, released %d, died %d", recruitsAdopted, recruitsReleased,
+         recruitsDied);
+    logf(KEROSENE_LOG_INFO, "aa gunners %d, aircraft downed %d", aaGunners, aaDowned);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
 }
@@ -3726,6 +3889,7 @@ void retargetAll() {
         if (!f.alive) continue;
         if (!f.configured) configureFighter(f);
         if (f.animal) continue;
+        if (f.aaRole) continue;  // anti-air crews keep the target set by updateAntiAir
         const KeroHandle target = chooseTarget(f, g_havePlayer);
         if (handleValid(target)) g_api->ped_fight(g_api->context, f.h, target);
     }
@@ -3805,6 +3969,11 @@ void pollFighters() {
             f.alive = false;
             f.hp = 0.f;
             f.deadSince = g_elapsed;
+            if (f.recruit) {
+                // Adopted peds are never despawned: hand them back on death too.
+                releaseRecruit(f, "died");
+                ++g_recruitsDied;
+            }
             recordDeath(f.faction);
             markCombatActivityNear(f.pos);
             removeBlip(f);
@@ -3997,7 +4166,7 @@ void pursuitPass(double dt) {
         int memberCount = 0;
         for (size_t i = 0; i < g_fighters.size() && memberCount < kPursuitRoster; ++i) {
             const Fighter& f = g_fighters[i];
-            if (f.faction != faction || !f.alive || f.despawned || f.inVehicle) continue;
+            if (f.faction != faction || !f.alive || f.despawned || f.inVehicle || f.aaRole) continue;
             members[memberCount++] = int(i);
         }
         if (memberCount == 0) continue;
@@ -4081,9 +4250,8 @@ void pursuitPass(double dt) {
             if (!handleValid(tPed)) continue;
 
             const float d = dist3(f.pos, tPos);
-            notePair(faction, tFac, d);
             if (d <= engage) {
-                ++g_engagedCount;
+                ++g_engagedCount;  // engaged fighters accrue no pursuit failures
                 if (orders < kPursuitBudget) {
                     g_api->ped_fight(g_api->context, f.h, tPed);
                     ++orders;
@@ -4095,6 +4263,7 @@ void pursuitPass(double dt) {
             } else {
                 ++g_pursuingCount;
                 f.pursuing = true;
+                notePair(faction, tFac, d);
                 if (reissue && orders < kPursuitBudget) {
                     // Standoff point engaged-range short of the target, with a +/-6 m lateral spread so
                     // members don't walk single-file.
@@ -4228,6 +4397,171 @@ void updateEscalation() {
     }
 }
 
+// ---- ambient recruits (0.5.0) ---------------------------------------------------------------------
+// Adopt nearby gang and law peds into the war. Core and always on during a war while the cap is above zero; the
+// cap is the only off switch. Adopted peds are released with ped_release, never despawned.
+
+int recruitRadius() {
+    return g_recruitRadius >= 50 ? clampInt(g_recruitRadius, 50, 300) : clampInt(g_radius, 50, 300);
+}
+
+int lawFactionIndex() {
+    for (int i = 0; i < g_planCount; ++i)
+        if (g_plans[i].type == FT_LAW) return i;
+    return -1;
+}
+
+int gangFactionForModel(uint64_t model, const KeroVec3& pos) {
+    int match = -1, nearest = -1;
+    float best = 1e9f;
+    for (int i = 0; i < g_planCount; ++i) {
+        if (g_plans[i].type != FT_GANG) continue;
+        if (match < 0)
+            for (int m = 0; m < g_plans[i].modelCount; ++m)
+                if (modelKey(g_plans[i].models[m]) == model) {
+                    match = i;
+                    break;
+                }
+        const float d = dist3(pos, g_anchor[i]);
+        if (d < best) {
+            best = d;
+            nearest = i;
+        }
+    }
+    return match >= 0 ? match : nearest;
+}
+
+bool isOurPed(KeroHandle h) {
+    for (const Fighter& f : g_fighters)
+        if (!f.despawned && sameHandle(f.h, h)) return true;
+    return false;
+}
+
+int recruitCount() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.recruit && f.alive && !f.despawned) ++n;
+    return n;
+}
+
+// Release one recruit: ped_release when adopted, side restore in the no-adopt fallback. It never despawns.
+void releaseRecruit(Fighter& f, const char* why) {
+    if (!f.recruit || f.despawned) return;
+    if (f.adopted && hasAdopt())
+        g_api->ped_release(g_api->context, f.h);
+    else if (handleValid(f.h) && f.alive && f.homeSide && g_api)
+        g_api->ped_set_side(g_api->context, f.h, f.homeSide);
+    f.despawned = true;
+    f.alive = false;
+    ++g_recruitsReleased;
+    if (g_elapsed - g_recruitLogTimer >= 2.0) {
+        g_recruitLogTimer = g_elapsed;
+        logf(KEROSENE_LOG_INFO, "recruit released (%s, %d adopted so far)", why, g_recruitsAdopted);
+    }
+}
+
+// Reap recruits that walked out of the war or (later) died; called from the 1 Hz pass.
+void releaseRecruitsBeyond(float factor) {
+    const float limit = float(g_radius) * factor;
+    for (size_t i = 0; i < g_fighters.size();) {
+        Fighter& f = g_fighters[i];
+        if (f.recruit && f.alive && dist3(f.pos, g_zoneCentre) > limit) {
+            releaseRecruit(f, "left the zone");
+            g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
+    }
+}
+
+void releaseAllRecruits(const char* why) {
+    for (Fighter& f : g_fighters)
+        if (f.recruit) releaseRecruit(f, why);
+}
+
+void recruitPass() {
+    if (!g_warActive || g_ambientRecruits <= 0 || !hasWorld(g_api)) return;
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    if (ownedPedCount() + std::max(1, g_waveSize) > cap) {
+        if (!g_recruitBudgetLogged) {
+            g_recruitBudgetLogged = true;
+            logf(KEROSENE_LOG_INFO, "recruits: holding back to keep room for a wave (%d/%d owned)",
+                 ownedPedCount(), cap);
+        }
+        return;
+    }
+    const int limit = clampInt(g_ambientRecruits, 0, 24);
+    if (recruitCount() >= limit) return;
+
+    KeroHandle near[64] = {};
+    const int found = int(g_api->peds_near(g_api->context, g_zoneCentre, float(recruitRadius()), near, 64));
+    const bool adoptable = hasAdopt();
+    if (!adoptable && !g_recruitLimitedLogged) {
+        g_recruitLimitedLogged = true;
+        logLine(KEROSENE_LOG_INFO,
+                "recruits: ped_adopt is missing; limited mode (ped_set_side + ped_fight, side restored on stop)");
+    }
+    for (int i = 0; i < found && recruitCount() < limit; ++i) {
+        if (!handleValid(near[i]) || isOurPed(near[i])) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) continue;
+        if (info.alive != 1) continue;  // dead, dying or despawned: nothing else may be called on it
+        if (info.category != KEROSENE_CATEGORY_GANG && info.category != KEROSENE_CATEGORY_LAW) continue;
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+
+        const bool law = info.category == KEROSENE_CATEGORY_LAW;
+        int faction = -1;
+        if (law) {
+            faction = lawFactionIndex();
+            if (faction < 0) faction = kPoliceFaction;
+        } else {
+            faction = gangFactionForModel(info.model, info.pos);
+        }
+        if (faction < 0 || !g_sides[faction]) continue;
+        const uint32_t side = g_sides[faction];
+
+        bool adopted = false;
+        if (adoptable) {
+            const int32_t rc = g_api->ped_adopt(g_api->context, near[i], KEROSENE_ADOPT_MISSION);
+            adopted = rc == KEROSENE_OK;
+        }
+        g_api->ped_set_side(g_api->context, near[i], side);
+        if (adopted) {
+            g_api->ped_combat_style(g_api->context, near[i], combatPreset());
+            if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, near[i], randomAccuracy());
+            if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(near[i], faction < g_planCount ? g_plans[faction].type : FT_LAW);
+        } else {
+            const KeroHandle target = nearestEnemyPed(faction, info.pos);
+            if (handleValid(target)) g_api->ped_fight(g_api->context, near[i], target);
+        }
+
+        Fighter f{};
+        f.h = near[i];
+        f.faction = faction;
+        f.type = faction < g_planCount ? g_plans[faction].type : FT_LAW;
+        f.alive = true;
+        f.configured = adopted;
+        f.accuracy = randomAccuracy();
+        f.hp = float(info.health);
+        f.pos = info.pos;
+        f.recruit = true;
+        f.adopted = adopted;
+        f.homeSide = info.home_side;
+        f.model = info.model;
+        f.lastActivity = g_elapsed;
+        if (adopted) configureFighter(f);
+        g_fighters.push_back(f);
+        ++g_recruitsAdopted;
+        if (law) ++g_recruitsLaw; else ++g_recruitsGang;
+        if (g_elapsed - g_recruitLogTimer >= 2.0) {
+            g_recruitLogTimer = g_elapsed;
+            logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s)", g_recruitsAdopted,
+                 law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited");
+        }
+    }
+}
+
 void tickWar(double dt) {
     // One road-spawn query per tick across all car jobs; the next frame tops it up.
     g_carRoadBudget.store(1);
@@ -4262,6 +4596,18 @@ void tickWar(double dt) {
         g_animalTimer = 0.0;
         if (!g_havePlayer) g_havePlayer = findPlayer(&g_player);
         animalPass();
+    }
+    if (g_warActive) {
+        g_recruitTimer += dt;
+        if (g_recruitTimer >= 2.0) {
+            g_recruitTimer = 0.0;
+            recruitPass();
+        }
+        g_aaTimer += dt;
+        if (g_aaTimer >= 3.0) {
+            g_aaTimer = 0.0;
+            updateAntiAir();
+        }
     }
 
     if (g_keepWanted && g_wantedWasZero && g_wantedTimer >= 1.0) {
@@ -4300,6 +4646,7 @@ void tickWar(double dt) {
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
+        logf(KEROSENE_LOG_INFO, "recruits %d (law %d, gang %d)", recruitCount(), g_recruitsLaw, g_recruitsGang);
     }
 
     updateEscalation();
@@ -4327,6 +4674,7 @@ void tickWar(double dt) {
     // Stalemate: no deaths for 15 s and less than a 5% drop in total HP over that window, at most one push every 12 s.
     if (g_stalemateTimer >= 1.0) {
         g_stalemateTimer = 0.0;
+        releaseRecruitsBeyond(1.5f);
         const float hp = totalHp();
         if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
             g_stalemateDeaths = g_deaths;
@@ -4441,6 +4789,9 @@ void KEROSENE_CALL onDuration(void*, int32_t value) { g_duration = clampInt(valu
 void KEROSENE_CALL onFormation(void*, int32_t value) { g_formation = clampInt(value, 0, 2); }
 void KEROSENE_CALL onFactionCount(void*, int32_t value) { g_factionCount = clampInt(value, 2, 4); }
 void KEROSENE_CALL onUseLocals(void*, int32_t value) { g_useLocals = value ? 1 : 0; }
+void KEROSENE_CALL onAmbientRecruits(void*, int32_t value) { g_ambientRecruits = clampInt(value, 0, 24); }
+void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = clampInt(value, 50, 300); }
+void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
 void KEROSENE_CALL onAnimals(void*, int32_t value) { g_includeAnimals = value ? 1 : 0; }
 void KEROSENE_CALL onCombatStyle(void*, int32_t value) {
     g_combatStyle = clampInt(value, 0, 2);
@@ -4579,6 +4930,13 @@ void buildMenus() {
         else
             g_api->add_info(ctx, g_factionsMenu, "Spawn near cover",
                             "Prefer spawn spots shielded from the nearest enemy.", coverInfoText, nullptr);
+        saveItem(g_api->add_int(ctx, g_factionsMenu, "Ambient recruits",
+                                "Adopt nearby gang/law peds into the war; 0 turns it off (0-24).",
+                                g_ambientRecruits, 0, 24, 1, "%d", onAmbientRecruits, nullptr));
+        saveItem(g_api->add_int(ctx, g_factionsMenu, "Recruit radius",
+                                "How far around the zone recruits are taken (50-300 m; 0 follows the zone radius).",
+                                g_recruitRadius >= 50 ? g_recruitRadius : g_radius, 50, 300, 10, "%d m",
+                                onRecruitRadius, nullptr));
     }
 
     if (g_combatMenu) {
@@ -4608,7 +4966,7 @@ void buildMenus() {
                                    g_escUpgrade, onEscUpgrade, nullptr));
         if (hasAircraft()) {
             saveItem(g_api->add_toggle(ctx, g_escMenu, "Aircraft",
-                                       "Send a helicopter on every other car wave at high tiers. Off by default.",
+                                       "Send air waves on their own timer at high tiers. Off by default.",
                                        g_escAircraft, onEscAircraft, nullptr));
             saveItem(g_api->add_int(ctx, g_escMenu, "Max aircraft", "How many aircraft may be alive at once (1-2).",
                                     g_escMaxAir, 1, 2, 1, "%d", onEscMaxAir, nullptr));
@@ -4619,6 +4977,9 @@ void buildMenus() {
             g_api->add_info(ctx, g_escMenu, "Aircraft",
                             "Needs Kerosene with the World API air extension.", missingWorldText, nullptr);
         }
+        saveItem(g_api->add_toggle(ctx, g_escMenu, "Anti-air (gangs)",
+                                   "Gang factions put rocket gunners on incoming aircraft while escalation is on.",
+                                   g_aaGangs, onAaGangs, nullptr));
     }
 
     if (g_reinfMenu) {
@@ -4740,6 +5101,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_escStartTier = clampInt(g_escStartTier, 0, std::min(2, g_escMaxTier));
     g_escMaxAir = clampInt(g_escMaxAir, 1, 2);
     g_escAirMode = clampInt(g_escAirMode, 0, 1);
+    g_ambientRecruits = clampInt(g_ambientRecruits, 0, 24);
+    if (g_recruitRadius != 0) g_recruitRadius = clampInt(g_recruitRadius, 50, 300);
+    g_aaGangs = g_aaGangs ? 1 : 0;
     g_trMode = clampInt(g_trMode, 0, 2);
     g_trBoatWaves = g_trBoatWaves ? 1 : 0;
     g_trDropWaves = g_trDropWaves ? 1 : 0;
@@ -4832,7 +5196,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.4.1");
+    std::snprintf(out->version, sizeof out->version, "0.5.0");
     return KEROSENE_OK;
 }
 

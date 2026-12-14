@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.4.0**.
+Current version: **0.5.0**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -150,7 +150,7 @@ Addons > Ped War
     Max tier                           highest tier reached, 1-4 (default 4)
     Start tier                         tier the war starts at, 0-2 (default 0)
     Upgrade existing fighters          re-arm living fighters when the tier rises (default on)
-    Aircraft                           send a helicopter on every other car wave (default off;
+    Aircraft                           send an air wave on its own timer (default off;
                                        needs the air World API)
     Max aircraft                       1-2 alive at once (default 1)
     Aircraft behaviour                 Circle & shoot | Land & rappel (default Circle & shoot)
@@ -222,6 +222,18 @@ Addons > Ped War
 - Stalemate push: if 15 s pass without a death and total HP drops less than 5% over that window, half of each
   faction is sent 60% of the way toward the nearest enemy faction's centroid and then told to fight; pushes are
   at least 12 s apart. When pursuit is on, peds that are currently pursuing are skipped by the push.
+- **Ambient recruits** (0.5.0, core): every 2 s nearby gang and law peds inside the recruit
+  radius are adopted with ped_adopt, put on the matching faction side, armed if unarmed and
+  fought like any other member. Law joins the war's police faction; gang models join the gang
+  faction they match, else the nearest one. Recruits count toward the ped budget with one
+  wave always kept in reserve, and are released with ped_release (never despawned) on stop,
+  on death, and when they leave 1.5x the zone. Without ped_adopt the addon uses
+  ped_set_side + ped_fight and restores the side on stop. Settings: **Ambient recruits**
+  (0-24, default 12) and **Recruit radius** (50-300 m, default the zone radius).
+- **Anti-air (gangs)** (0.5.0, escalation toggle, default on): an air-wave aircraft within
+  300 m (kept to 400 m) draws the nearest two gunners (three at tier 3) with rocket launchers,
+  re-targeting the pilot/vehicle every 3 s; aircraft lost while engaged are counted as shot
+  down.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
