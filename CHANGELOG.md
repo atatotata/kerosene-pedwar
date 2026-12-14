@@ -5,6 +5,40 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [0.5.2] - 2026-12-14
+
+Review fixes. Local only; not pushed.
+
+### Fixed
+
+- Follow-mode relocate: the >2x reclaim now skips fighters still in a vehicle (car, aircraft or
+  transport crew) and animals/AA gunners, exactly like the leash, so crew are only reclaimed once
+  on foot; recruits are still released, never despawned.
+- Anti-air: recruits are never picked as gunners, released/dead/erased fighters are dropped from
+  `crew.gunners` before every re-task, dead gunners are replaced, `aaRole` is cleared on every
+  previous gunner not re-picked on an aircraft switch or revert, and the pilot is re-read from the
+  aircraft (no pilot: counted as downed and reverted). `g_aaDowned` now counts only aircraft or
+  pilots that are actually destroyed, not ones that fly out of the 400 m keep radius.
+- Recruit blips: `releaseRecruit` removes the blip, covering every erase path (relocate,
+  `releaseRecruitsBeyond`, death, stop).
+- Transport places: the worker fills a local `TransportPlaces` and publishes it through a pending
+  slot; only the tick swaps it in, and results are discarded when an epoch from a start/stop or
+  zone move has superseded them. No more shared-struct race with the worker.
+- Recruit scanning: `ped_set_side` and the rest are only called after `ped_adopt` returns
+  `KEROSENE_OK`. Limited mode keeps the fallback but skips peds whose side is no longer their home
+  group (likely another addon's) in addition to PLAYER/BODYGUARD.
+- Follow-mode leash: excludes fighters that are pursuing or already engaged, and the threshold is
+  `max(0.9r, Engage range + 20 m)` so pursuit works at small radii.
+- Car goal jumps: a >150 m jump that persists for 2 checks or 6 s is a real move/teleport and is
+  re-adopted (`car N: goal moved (n m), re-targeting`) instead of being ignored forever.
+- Ped budget: `updateWaves` also subtracts air and transport pending crews, and the relocate room
+  no longer counts doomed fighters as freed until their cleanup job completes.
+- Telemetry: a recruit death counts as died only, adoptions count each unique ped once per war, and
+  anti-air downed follows the real-destruction rule above.
+- Limited-mode dead recruits: the side is restored even when the ped is dead, skipping only a
+  handle that no longer exists. Replaced the raw give status `3`/`5` with named constants
+  (`kGiveStillRunning`, `kGiveDone`) documented as Kerosene's async give status.
+
 ## [0.5.1] - 2026-12-14
 
 Crash and behaviour fixes from the handoff review. Local only; not pushed.

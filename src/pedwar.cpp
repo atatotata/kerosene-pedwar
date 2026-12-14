@@ -197,8 +197,11 @@ void cleanupNow(std::vector<Fighter>& list);  // defined after the spawn jobs; r
 int carCrewPending();
 int airCrewPending();
 int transportCrewPending();
+float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
+// Peds handed to an async cleanup job still hold their world-ped slot until that job despawns them, so budget them.
+std::atomic<int> g_cleanupPending{0};
 
 bool g_warActive = false;
 double g_elapsed = 0.0;
@@ -229,9 +232,11 @@ double g_waveTimer = 0.0, g_stalemateTimer = 0.0, g_zoneTimer = 0.0;
 // 0.5.0 ambient recruit state (functions live near tickWar).
 int g_recruitsAdopted = 0, g_recruitsReleased = 0, g_recruitsDied = 0;
 int g_recruitsLaw = 0, g_recruitsGang = 0;
+// Unique peds adopted this war, so a ped released and adopted again is not counted twice.
+std::vector<KeroHandle> g_recruitAdoptedHandles;
 double g_recruitTimer = 0.0, g_recruitLogTimer = -1e9;
 bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false;
-void releaseRecruit(Fighter& f, const char* why);
+void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
 int g_stalemateDeaths = 0;
@@ -354,6 +359,8 @@ struct CarRun {
     int stageIndex = 0;
     double lastStageAt = -1e9;
     bool jumpLogged = false;      // "goal jump ignored" is logged once per car
+    int goalJumpChecks = 0;       // consecutive watches that saw a >kCarGoalJump move (0.5.2)
+    double goalJumpSince = 0.0;   // when the current run of jumps started
     float checkDist = 1e9f;       // best distance 20 s ago, for the 60 s give-up rule
     double checkTime = 0.0;
     double slowTimer = 0.0;       // stopped under 2 m/s within 80 m
@@ -747,11 +754,14 @@ int weaponTierFor(int type, int tier) {
 // 0.4.1: gives are counted per hash; three failures blacklist that hash for the war and the ped falls back to
 // ped_arm_set for the tier. Kerosene's async give reports 3 while the item give is still running and 5 when it
 // is done, so neither counts as a hash failure.
+// 0.5.2: name those two codes; they come from Kerosene's asynchronous ped_give_weapon status, not from this addon.
+constexpr int32_t kGiveStillRunning = 3;
+constexpr int32_t kGiveDone = 5;
 bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip) {
     if (!hasGiveWeapon()) return false;
     const int32_t rc = g_api->ped_give_weapon(g_api->context, ped, hash, ammo, equip);
     std::lock_guard<std::mutex> lock(g_weaponMutex);
-    if (rc == KEROSENE_OK || rc == 3 /* still running */ || rc == 5 /* done */) {
+    if (rc == KEROSENE_OK || rc == kGiveStillRunning || rc == kGiveDone) {
         ++g_weaponOk;
         return true;
     }
@@ -1391,6 +1401,8 @@ void waveJob(void* user) {
 // 2x the radius are reclaimed (recruits released, owned peds despawned) and respawned on the new ring within budget.
 void relocatePass() {
     const float r = float(g_radius);
+    // Leash must clear the engage range so pursuit still has room to run at small radii (0.5.2).
+    const float leash = std::max(r * 0.9f, float(g_engageRange) + 20.f);
     std::vector<Fighter> doomed;
     int missing[kSideCount] = {};
     for (size_t i = 0; i < g_fighters.size();) {
@@ -1401,6 +1413,12 @@ void relocatePass() {
         }
         const float d = dist3(f.pos, g_zoneCentre);
         if (d > r * 2.f) {
+            // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals and
+            // AA gunners are left alone until they unload (same guard as the leash below). 0.5.2.
+            if (f.inVehicle || f.animal || f.aaRole) {
+                ++i;
+                continue;
+            }
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
@@ -1410,7 +1428,9 @@ void relocatePass() {
             g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
             continue;
         }
-        if (d > r * 0.9f && !f.inVehicle && !f.animal && !f.aaRole) {
+        // Walk stragglers back, but not fighters pursuing or already engaged: they are where the fight is.
+        if (d > leash && !f.inVehicle && !f.animal && !f.aaRole && !f.pursuing &&
+            nearestEnemyDistance(f) > float(g_engageRange)) {
             const KeroVec3 at = (f.faction >= 0 && f.faction < g_planCount) ? g_anchor[f.faction] : g_zoneCentre;
             g_api->ped_go_to(g_api->context, f.h, at, 1.0f);
         }
@@ -1420,9 +1440,11 @@ void relocatePass() {
         logf(KEROSENE_LOG_INFO, "relocate: reclaimed %d stranded fighter(s)", int(doomed.size()));
         cleanupNow(doomed);
     }
-    // Respawn replaces the reclaimed peds on the new ring, one wave job per faction, budget permitting.
+    // Respawn replaces the reclaimed peds on the new ring, one wave job per faction, budget permitting. Doomed
+    // fighters are still awaiting their cleanup job, so they keep counting against the cap (0.5.2).
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
-    int room = cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
+    int room = cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
+               transportCrewPending();
     for (int faction = 0; faction < g_planCount && room > 0; ++faction) {
         int count = std::min(missing[faction], room);
         if (count <= 0) continue;
@@ -1450,7 +1472,9 @@ struct CleanupCtx {
 void cleanupJob(void* user) {
     CleanupCtx* ctx = static_cast<CleanupCtx*>(user);
     if (!ctx) return;
+    const int n = int(ctx->fighters.size());
     despawnBatch(ctx->fighters);
+    g_cleanupPending.fetch_sub(n);
     delete ctx;
 }
 
@@ -1459,7 +1483,11 @@ void cleanupNow(std::vector<Fighter>& list) {
     if (g_api && g_live) {
         CleanupCtx* ctx = new CleanupCtx;
         ctx->fighters.swap(list);
-        if (g_api->post_job(g_api->context, "Ped War: cleanup", cleanupJob, ctx) == KEROSENE_OK) return;
+        const int n = int(ctx->fighters.size());
+        if (g_api->post_job(g_api->context, "Ped War: cleanup", cleanupJob, ctx) == KEROSENE_OK) {
+            g_cleanupPending.fetch_add(n);  // still holding their world slots until the job runs
+            return;
+        }
         list.swap(ctx->fighters);
         delete ctx;
     }
@@ -2011,15 +2039,33 @@ void carWatch(CarRun& c) {
         c.driverOk = g_api->ped_info(g_api->context, info.driver, &ped) == KEROSENE_OK && ped.alive;
     }
     // 0.4.1: re-read the goal on every watch so follow mode moves the fight, but refuse a >150 m jump.
+    // 0.5.2: a jump that persists for 2 checks or 6 s is a real move/teleport, so re-adopt the new goal.
     const KeroVec3 ng = carGoal(c.faction);
     if (c.hasGoal && dist3(ng, c.goal) > kCarGoalJump) {
-        if (!c.jumpLogged) {
+        if (c.goalJumpChecks == 0) c.goalJumpSince = g_elapsed;
+        ++c.goalJumpChecks;
+        if (c.goalJumpChecks >= 2 || g_elapsed - c.goalJumpSince >= 6.0) {
+            logf(KEROSENE_LOG_INFO, "car %d: goal moved (%.0f m), re-targeting", c.index,
+                 double(dist3(ng, c.goal)));
+            c.goal = ng;
+            c.hasGoal = true;
+            c.jumpLogged = false;
+            c.goalJumpChecks = 0;
+            c.goalJumpSince = 0.0;
+            if (c.state == CAR_DRIVE) {
+                c.stageTimer = kCarStageEvery;  // re-stage toward the new goal on the next watch
+                issueCarDrive(c, c.goal);
+            }
+        } else if (!c.jumpLogged) {
             c.jumpLogged = true;
             logf(KEROSENE_LOG_WARNING, "car %d: goal jump ignored", c.index);
         }
     } else {
         c.goal = ng;
         c.hasGoal = true;
+        c.jumpLogged = false;
+        c.goalJumpChecks = 0;
+        c.goalJumpSince = 0.0;
     }
     const float dg = dist3(c.pos, c.goal);
     if (dg < c.bestDist) c.bestDist = dg;
@@ -2569,6 +2615,7 @@ int g_trSent[5] = {}, g_trArrived[5] = {}, g_trUnloaded[5] = {}, g_trGaveUp[5] =
 struct TransportPlaces {
     KeroVec3 centre{};
     bool valid = false;
+    unsigned epoch = 0;  // generation stamp: worker results older than the latest war/zone change are discarded
     KeroPlace airports[8]{};
     int airportCount = 0;
     KeroPlace stations[8]{};
@@ -2621,61 +2668,100 @@ int transportCrewPending() {
 }
 
 // 0.5.1: places are rescanned through post_job, only when the zone moved more than 0.5x the radius, and throttled.
+// 0.5.2: the worker fills a local copy and publishes it through a pending slot; only the tick thread swaps it into
+// g_trPlaces, so readers never see a half-written cache. Every result carries the epoch it was started under.
 struct TransportPlacesCtx {
     KeroVec3 centre{};
+    unsigned epoch = 0;
 };
 std::atomic<bool> g_trPlacesBusy{false};
+std::atomic<unsigned> g_trPlacesEpoch{1};  // bumped on start/stop and when a new scan must supersede an old one
+std::mutex g_trPlacesMutex;
+TransportPlaces g_trPending;
+std::atomic<bool> g_trPendingReady{false};
+KeroVec3 g_trPlacesScanCentre{};
+unsigned g_trPlacesScanEpoch = 0;
 double g_trPlacesScanAt = -1e9;
 
 void refreshTransportPlacesJob(void* user) {
     TransportPlacesCtx* ctx = static_cast<TransportPlacesCtx*>(user);
     if (!ctx) return;
     const KeroVec3 centre = ctx->centre;
+    const unsigned epoch = ctx->epoch;
     delete ctx;
-    if (!hasPlacesApi()) {
-        g_trPlaces.valid = false;
-        g_trPlacesBusy = false;
-        return;
+    TransportPlaces local;
+    local.centre = centre;
+    local.epoch = epoch;
+    if (hasPlacesApi()) {
+        local.valid = true;
+        if (g_trPlaneWaves || g_trDropWaves) {
+            const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_AIRPORT, centre, 600.f,
+                                            local.airports, 8);
+            local.airportCount = clampInt(n, 0, 8);
+        }
+        if (g_trTrainWaves) {
+            const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_STATION, centre, 300.f,
+                                            local.stations, 8);
+            local.stationCount = clampInt(n, 0, 8);
+        }
+        if (g_trBoatWaves) {
+            const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_MARINA, centre, 400.f,
+                                            local.marinas, 4);
+            local.marinaCount = clampInt(n, 0, 4);
+        }
     }
-    g_trPlaces.centre = centre;
-    g_trPlaces.valid = true;
-    g_trPlaces.airportCount = 0;
-    g_trPlaces.stationCount = 0;
-    g_trPlaces.marinaCount = 0;
-    if (!g_trDropWaves && !g_trPlaneWaves && !g_trTrainWaves && !g_trBoatWaves) {
-        g_trPlacesBusy = false;
-        return;
-    }
-    if (g_trPlaneWaves || g_trDropWaves) {
-        for (KeroPlace& p : g_trPlaces.airports) p = KeroPlace{};
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_AIRPORT, centre, 600.f,
-                                        g_trPlaces.airports, 8);
-        g_trPlaces.airportCount = clampInt(n, 0, 8);
-    }
-    if (g_trTrainWaves) {
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_STATION, centre, 300.f,
-                                        g_trPlaces.stations, 8);
-        g_trPlaces.stationCount = clampInt(n, 0, 8);
-    }
-    if (g_trBoatWaves) {
-        const int n = g_api->places_near(g_api->context, KEROSENE_PLACE_MARINA, centre, 400.f,
-                                        g_trPlaces.marinas, 4);
-        g_trPlaces.marinaCount = clampInt(n, 0, 4);
+    {
+        std::lock_guard<std::mutex> lock(g_trPlacesMutex);
+        g_trPending = local;
+        g_trPendingReady = true;
     }
     g_trPlacesBusy = false;
 }
 
+// Tick thread: swap in a finished scan if it still belongs to the current war/zone generation.
+void publishTransportPlaces() {
+    if (!g_trPendingReady.load()) return;
+    TransportPlaces ready;
+    {
+        std::lock_guard<std::mutex> lock(g_trPlacesMutex);
+        if (!g_trPendingReady.load()) return;
+        ready = g_trPending;
+        g_trPendingReady = false;
+    }
+    if (ready.epoch != g_trPlacesEpoch.load()) return;  // stale: a start/stop or zone move superseded it
+    g_trPlaces = ready;
+}
+
+void invalidateTransportPlaces() {
+    ++g_trPlacesEpoch;
+    g_trPlaces.valid = false;
+    g_trPlacesScanAt = -1e9;
+    g_trPlacesScanEpoch = 0;
+}
+
 void maybeRefreshTransportPlaces() {
+    publishTransportPlaces();
     if (!hasPlacesApi()) {
         g_trPlaces.valid = false;
         return;
     }
-    if (g_trPlacesBusy.load()) return;
-    if (g_trPlaces.valid && dist3(g_trPlaces.centre, g_zoneCentre) <= float(g_radius) * 0.5f) return;
+    const float moved = g_trPlaces.valid ? dist3(g_trPlaces.centre, g_zoneCentre) : 0.f;
+    const bool needScan = !g_trPlaces.valid || moved > float(g_radius) * 0.5f;
+    if (g_trPlacesBusy.load()) {
+        // A scan is in flight: if the zone has since moved far from where it was started, retire that result.
+        if (needScan && g_trPlacesScanEpoch == g_trPlacesEpoch.load() &&
+            dist3(g_trPlacesScanCentre, g_zoneCentre) > float(g_radius) * 0.5f)
+            ++g_trPlacesEpoch;
+        return;
+    }
+    if (!needScan) return;
     if (g_elapsed - g_trPlacesScanAt < 2.0) return;  // throttle rescans
     g_trPlacesScanAt = g_elapsed;
     TransportPlacesCtx* ctx = new TransportPlacesCtx;
     ctx->centre = g_zoneCentre;
+    ctx->epoch = ++g_trPlacesEpoch;
+    g_trPlacesScanCentre = g_zoneCentre;
+    g_trPlacesScanEpoch = ctx->epoch;
     g_trPlacesBusy = true;
     if (g_api->post_job(g_api->context, "Ped War: transport places", refreshTransportPlacesJob, ctx) != KEROSENE_OK) {
         g_trPlacesBusy = false;
@@ -3432,11 +3518,28 @@ void aaArmJob(void* user) {
     delete ctx;
 }
 
+// Resolve a stored crew slot back to the fighter it belongs to, or nullptr once released, dead or erased.
+Fighter* fighterForHandle(const KeroHandle& h) {
+    if (!handleValid(h)) return nullptr;
+    for (Fighter& f : g_fighters)
+        if (sameHandle(f.h, h)) return &f;
+    return nullptr;
+}
+
 void clearAaRoles() {
     for (Fighter& f : g_fighters)
         if (f.aaRole) f.aaRole = false;
     for (int i = 0; i < kMaxFactions; ++i) g_aa[i] = AaCrew{};
     g_aaGunners = 0;
+}
+
+// Release a faction's crew and clear aaRole only on the gunners that still exist (0.5.2).
+void dropAaCrew(AaCrew& crew) {
+    for (int k = 0; k < crew.gunnerCount && k < 3; ++k) {
+        Fighter* f = fighterForHandle(crew.gunners[k]);
+        if (f) f->aaRole = false;
+    }
+    crew = AaCrew{};
 }
 
 void updateAntiAir() {
@@ -3448,15 +3551,26 @@ void updateAntiAir() {
     for (int faction = 0; faction < g_planCount; ++faction) {
         AaCrew& crew = g_aa[faction];
         if (g_plans[faction].type == FT_LAW) {
-            crew = AaCrew{};
+            dropAaCrew(crew);
             continue;
+        }
+        // Before every re-task, drop any gunner that was released, died or erased since the last pass, and any
+        // recruit that used to hold a slot (recruits are never gunners; 0.5.2).
+        for (int k = 0; k < crew.gunnerCount && k < 3;) {
+            Fighter* f = fighterForHandle(crew.gunners[k]);
+            if (!f || !f->alive || f->despawned || f->recruit) {
+                if (f) f->aaRole = false;
+                crew.gunners[k] = crew.gunners[crew.gunnerCount - 1];
+                crew.gunners[--crew.gunnerCount] = KeroHandle{};
+                continue;
+            }
+            ++k;
         }
         // Keep the current aircraft while it is alive and within the keep radius; otherwise pick a new one.
         const AircraftRun* air = nullptr;
-        for (const AircraftRun& a : g_aircraft) {
-            if (!a.exists) continue;
-            if (a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep) air = &a;
-        }
+        if (crew.airIndex >= 0)
+            for (const AircraftRun& a : g_aircraft)
+                if (a.exists && a.index == crew.airIndex && dist3(a.pos, g_zoneCentre) <= kAaKeep) air = &a;
         if (!air)
             for (const AircraftRun& a : g_aircraft) {
                 if (!a.exists || !areEnemies(faction, a.faction)) continue;
@@ -3464,25 +3578,60 @@ void updateAntiAir() {
                 air = &a;
                 break;
             }
+        // Revert when there is no target. Count a down only when the old aircraft is actually gone (destroyed or
+        // its pilot died and updateAircraft removed it), never when it simply flew out of the 400 m keep radius.
         if (!air) {
             if (crew.airIndex >= 0) {
-                ++g_aaDowned;
-                logf(KEROSENE_LOG_INFO, "air %d lost (shot down)", crew.airIndex);
-                for (Fighter& f : g_fighters)
-                    if (f.aaRole && f.faction == faction) f.aaRole = false;
+                bool stillThere = false;
+                for (const AircraftRun& a : g_aircraft)
+                    if (a.index == crew.airIndex) stillThere = true;
+                if (stillThere) {
+                    logf(KEROSENE_LOG_INFO, "air %d left the AA range", crew.airIndex);
+                } else {
+                    ++g_aaDowned;
+                    logf(KEROSENE_LOG_INFO, "air %d lost (destroyed)", crew.airIndex);
+                }
             }
-            crew = AaCrew{};
+            dropAaCrew(crew);
             continue;
+        }
+        // Re-read a live pilot from the aircraft: the stored crew handle can go stale. If there is none, the
+        // aircraft is going down: count it as downed and revert this faction (0.5.2).
+        KeroHandle pilot{};
+        {
+            KeroVehicleInfoV1 vi{};
+            vi.size = sizeof vi;
+            if (g_api->vehicle_info(g_api->context, air->veh, &vi) == KEROSENE_OK && vi.exists &&
+                handleValid(vi.driver)) {
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, vi.driver, &pi) == KEROSENE_OK && pi.alive) pilot = vi.driver;
+            }
+            if (!handleValid(pilot) && air->crewCount > 0 && handleValid(air->crew[0])) {
+                KeroPedInfoV1 pi{};
+                pi.size = sizeof pi;
+                if (g_api->ped_info(g_api->context, air->crew[0], &pi) == KEROSENE_OK && pi.alive) pilot = air->crew[0];
+            }
+            if (!handleValid(pilot)) {
+                ++g_aaDowned;
+                logf(KEROSENE_LOG_INFO, "air %d lost (no pilot)", air->index);
+                dropAaCrew(crew);
+                continue;
+            }
         }
         const int wanted = factionTier() >= 3 ? 3 : 2;
         if (crew.airIndex != air->index || crew.gunnerCount < wanted) {
+            // Keep the old picks so roles can be cleared for anyone the new pick does not retain.
+            KeroHandle old[3] = {crew.gunners[0], crew.gunners[1], crew.gunners[2]};
+            const int oldCount = crew.gunnerCount;
+            crew = AaCrew{};
             crew.airIndex = air->index;
-            crew.gunnerCount = 0;
             size_t picked[3] = {size_t(-1), size_t(-1), size_t(-1)};
             float best[3] = {1e9f, 1e9f, 1e9f};
             for (size_t i = 0; i < g_fighters.size(); ++i) {
                 const Fighter& f = g_fighters[i];
-                if (!f.alive || f.despawned || f.faction != faction || f.inVehicle || f.animal) continue;
+                // Never pick a recruit: it may be released at any time, so it must not hold a crew slot.
+                if (!f.alive || f.despawned || f.recruit || f.faction != faction || f.inVehicle || f.animal) continue;
                 const float d = dist3(f.pos, air->pos);
                 for (int slot = 0; slot < wanted; ++slot)
                     if (d < best[slot]) {
@@ -3496,12 +3645,21 @@ void updateAntiAir() {
                     }
             }
             AaArmCtx* arm = new AaArmCtx;
+            bool kept[3] = {false, false, false};
             for (int k = 0; k < wanted; ++k) {
                 if (picked[k] == size_t(-1)) continue;
                 Fighter& f = g_fighters[picked[k]];
+                for (int o = 0; o < oldCount && o < 3; ++o)
+                    if (sameHandle(old[o], f.h)) kept[o] = true;
                 f.aaRole = true;
                 crew.gunners[crew.gunnerCount++] = f.h;
                 arm->peds.push_back(f.h);
+            }
+            // Clear aaRole on every previous gunner that was not re-picked (aircraft switch or a shrink).
+            for (int o = 0; o < oldCount && o < 3; ++o) {
+                if (kept[o]) continue;
+                Fighter* f = fighterForHandle(old[o]);
+                if (f) f->aaRole = false;
             }
             if (!arm->peds.empty()) {
                 if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK)
@@ -3515,10 +3673,9 @@ void updateAntiAir() {
                  air->index);
         }
         // Refresh the fight order every 3 s: the pilot first, the vehicle if the pilot handle is gone.
-        const KeroHandle pilot = air->crewCount > 0 ? air->crew[0] : KeroHandle{};
+        const KeroHandle target = handleValid(pilot) ? pilot : air->veh;
         for (int k = 0; k < crew.gunnerCount; ++k) {
             if (!handleValid(crew.gunners[k])) continue;
-            const KeroHandle target = handleValid(pilot) ? pilot : air->veh;
             if (handleValid(target)) g_api->ped_fight(g_api->context, crew.gunners[k], target);
         }
         liveGunners += crew.gunnerCount;
@@ -3616,6 +3773,7 @@ void startWar() {
     g_carLimitHit = false;
     // 0.5.0 ambient recruits are per war too.
     g_recruitsAdopted = g_recruitsReleased = g_recruitsDied = 0;
+    g_recruitAdoptedHandles.clear();
     g_recruitsLaw = g_recruitsGang = 0;
     g_recruitTimer = 0.0;
     g_recruitLogTimer = -1e9;
@@ -3624,7 +3782,7 @@ void startWar() {
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
-    g_trPlaces.valid = false;   // rescan places for the new zone through the job on the first tick
+    invalidateTransportPlaces();  // discard any in-flight scan; rescan for the new zone on the first tick
     g_trPlacesScanAt = -1e9;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
     for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
@@ -3669,7 +3827,7 @@ void startWar() {
     g_trSerial = 0;
     g_trRotate = 0;
     for (int i = 0; i < 5; ++i) g_trTypeJobs[i] = 0;
-    g_trPlaces = TransportPlaces{};
+    invalidateTransportPlaces();
     g_escTier = g_escalation ? std::min(g_escMaxTier, g_escStartTier) : -1;
     g_escTierLogged = -1;
     {
@@ -3844,6 +4002,7 @@ void stopWar(const char* reason) {
     refreshStartLabel();
     clearAaRoles();
     releaseAllRecruits("war stopped");  // adopted peds go back to the game, never despawned
+    invalidateTransportPlaces();         // discard an in-flight places scan from this war
 
     int blips = 0;
     for (Fighter& f : g_fighters) {
@@ -4044,6 +4203,12 @@ void pollFighters() {
         const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
         if (rc == KEROSENE_BAD_HANDLE) {
             if (f.alive) {
+                if (f.recruit && !f.despawned) {
+                    // The handle is gone, so there is no side to restore or ped_release to make: count the death
+                    // only and let releaseRecruit drop the blip. Zero the handle so the release skips it (0.5.2).
+                    f.h = KEROSENE_HANDLE_NONE;
+                    releaseRecruit(f, "lost", true);
+                }
                 f.alive = false;
                 f.hp = 0.f;
                 f.deadSince = g_elapsed;
@@ -4066,9 +4231,9 @@ void pollFighters() {
             f.hp = 0.f;
             f.deadSince = g_elapsed;
             if (f.recruit) {
-                // Adopted peds are never despawned: hand them back on death too.
-                releaseRecruit(f, "died");
-                ++g_recruitsDied;
+                // Adopted peds are never despawned: hand them back on death too. A death counts as died only,
+                // not also as a release (0.5.2).
+                releaseRecruit(f, "died", true);
             }
             recordDeath(f.faction);
             markCombatActivityNear(f.pos);
@@ -4096,7 +4261,7 @@ bool factionCentroid(int faction, KeroVec3& out) {
 }
 
 // Send half of a faction 60% of the way toward the nearest enemy faction's centroid, then fight the nearest enemy.
-float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
+float nearestEnemyDistance(const Fighter& f, int* factionOut);
 void pushFaction(int faction) {
     KeroVec3 own{};
     if (!factionCentroid(faction, own)) return;
@@ -4427,7 +4592,8 @@ void updateWaves(double dt) {
     const int alive = aliveWithin(1.5f);
     const int owned = ownedPedCount();  // live owned peds; dead ones are despawned a few seconds after death
     const int roomWave = g_effectiveMaxAlive - alive;
-    const int roomTotal = g_effectiveCap - owned - carCrewPending();  // car crews still seated count too
+    // Car, air and transport crews still seated hold ped slots too (0.5.2).
+    const int roomTotal = g_effectiveCap - owned - carCrewPending() - airCrewPending() - transportCrewPending();
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
     if (count <= 0) {
         if (!g_waveSkipLogged) {
@@ -4558,18 +4724,25 @@ int recruitCount() {
 }
 
 // Release one recruit: ped_release when adopted, side restore in the no-adopt fallback. It never despawns.
-void releaseRecruit(Fighter& f, const char* why) {
+// 0.5.2: drop the blip here so every erase path is covered; a death counts as died, not as a release; the side is
+// restored even when the ped is already dead (only a handle that no longer exists is skipped).
+void releaseRecruit(Fighter& f, const char* why, bool died) {
     if (!f.recruit || f.despawned) return;
-    if (f.adopted && hasAdopt())
+    if (f.adopted && hasAdopt() && handleValid(f.h))
         g_api->ped_release(g_api->context, f.h);
-    else if (handleValid(f.h) && f.alive && f.homeSide && g_api)
+    else if (handleValid(f.h) && f.homeSide && g_api)
         g_api->ped_set_side(g_api->context, f.h, f.homeSide);
+    removeBlip(f);
     f.despawned = true;
     f.alive = false;
-    ++g_recruitsReleased;
+    if (died)
+        ++g_recruitsDied;
+    else
+        ++g_recruitsReleased;
     if (g_elapsed - g_recruitLogTimer >= 2.0) {
         g_recruitLogTimer = g_elapsed;
-        logf(KEROSENE_LOG_INFO, "recruit released (%s, %d adopted so far)", why, g_recruitsAdopted);
+        logf(KEROSENE_LOG_INFO, "recruit %s (%s, %d adopted so far)", died ? "died" : "released", why,
+             g_recruitsAdopted);
     }
 }
 
@@ -4579,7 +4752,7 @@ void releaseRecruitsBeyond(float factor) {
     for (size_t i = 0; i < g_fighters.size();) {
         Fighter& f = g_fighters[i];
         if (f.recruit && f.alive && dist3(f.pos, g_zoneCentre) > limit) {
-            releaseRecruit(f, "left the zone");
+            releaseRecruit(f, "left the zone");  // releaseRecruit drops the blip before we erase
             g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
             continue;
         }
@@ -4636,15 +4809,18 @@ void recruitPass() {
 
         bool adopted = false;
         if (adoptable) {
-            const int32_t rc = g_api->ped_adopt(g_api->context, near[i], KEROSENE_ADOPT_MISSION);
-            adopted = rc == KEROSENE_OK;
-        }
-        g_api->ped_set_side(g_api->context, near[i], side);
-        if (adopted) {
+            // Never touch a ped we failed to adopt: no ped_set_side, no fight order, no entry in g_fighters.
+            if (g_api->ped_adopt(g_api->context, near[i], KEROSENE_ADOPT_MISSION) != KEROSENE_OK) continue;
+            adopted = true;
+            g_api->ped_set_side(g_api->context, near[i], side);
             g_api->ped_combat_style(g_api->context, near[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, near[i], randomAccuracy());
             if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(near[i], faction < g_planCount ? g_plans[faction].type : FT_LAW);
         } else {
+            // Limited fallback (no ped_adopt). Skip peds another addon appears to own: a side that is no longer the
+            // ped's home group means someone else changed it. PLAYER and BODYGUARD were skipped above.
+            if (info.side && info.home_side && info.side != info.home_side) continue;
+            g_api->ped_set_side(g_api->context, near[i], side);
             const KeroHandle target = nearestEnemyPed(faction, info.pos);
             if (handleValid(target)) g_api->ped_fight(g_api->context, near[i], target);
         }
@@ -4665,8 +4841,18 @@ void recruitPass() {
         f.lastActivity = g_elapsed;
         if (adopted) configureFighter(f);
         g_fighters.push_back(f);
-        ++g_recruitsAdopted;
-        if (law) ++g_recruitsLaw; else ++g_recruitsGang;
+        // Count each unique ped once per war, even if it is released and adopted again (0.5.2).
+        bool firstAdopt = true;
+        for (const KeroHandle& h : g_recruitAdoptedHandles)
+            if (sameHandle(h, near[i])) {
+                firstAdopt = false;
+                break;
+            }
+        if (firstAdopt) {
+            g_recruitAdoptedHandles.push_back(near[i]);
+            ++g_recruitsAdopted;
+            if (law) ++g_recruitsLaw; else ++g_recruitsGang;
+        }
         if (g_elapsed - g_recruitLogTimer >= 2.0) {
             g_recruitLogTimer = g_elapsed;
             logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s)", g_recruitsAdopted,
@@ -5315,7 +5501,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.1");
+    std::snprintf(out->version, sizeof out->version, "0.5.2");
     return KEROSENE_OK;
 }
 

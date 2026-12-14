@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.5.1**.
+Current version: **0.5.2**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -227,13 +227,19 @@ Addons > Ped War
   fought like any other member. Law joins the war's police faction; gang models join the gang
   faction they match, else the nearest one. Recruits count toward the ped budget with one
   wave always kept in reserve, and are released with ped_release (never despawned) on stop,
-  on death, and when they leave 1.5x the zone. Without ped_adopt the addon uses
-  ped_set_side + ped_fight and restores the side on stop. Settings: **Ambient recruits**
-  (0-24, default 12) and **Recruit radius** (50-300 m, default the zone radius).
+  on death, and when they leave 1.5x the zone; their blip is removed on every release path.
+  A ped is only touched after ped_adopt succeeds; a death counts as died, not also as
+  released, and adoptions are counted once per unique ped per war. Without ped_adopt the
+  addon uses ped_set_side + ped_fight and restores the side on stop (even for a dead ped
+  whose handle still exists), skipping PLAYER/BODYGUARD peds and peds whose side no longer
+  matches their home group. Settings: **Ambient recruits** (0-24, default 12) and
+  **Recruit radius** (50-300 m, default the zone radius). Recruits are never anti-air gunners.
 - **Anti-air (gangs)** (0.5.0, escalation toggle, default on): an air-wave aircraft within
   300 m (kept to 400 m) draws the nearest two gunners (three at tier 3) with rocket launchers,
-  re-targeting the pilot/vehicle every 3 s; aircraft lost while engaged are counted as shot
-  down.
+  re-targeting the pilot/vehicle every 3 s. Released, dead and erased fighters are dropped
+  from the crew before every re-task, dead gunners are replaced, roles are cleared on a
+  switch, and the pilot is re-read from the aircraft. An aircraft is counted as downed only
+  when it or its pilot is actually destroyed, not when it flies out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
