@@ -1,4 +1,4 @@
-PED WAR 0.4.0  -  install guide
+PED WAR 0.5.3  -  install guide
 ===============================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
@@ -15,7 +15,7 @@ REQUIREMENTS
 
 - The LarpCity GTA VI emulator (or a compatible build) with ViceHook installed.
   Kerosene runs on ViceHook.
-- Kerosene with the World API (addon API 1.2). A stock Kerosene 0.11.0-alpha
+- Kerosene with the World API (addon API 1.2). A stock Kerosene 0.12.x-alpha
   release does not have it yet; the change is an upstream pull request.
 - Ped War itself needs no ViceHook SDK or extra DLLs: addon .asi files talk to
   Kerosene's addon API table.
@@ -27,13 +27,13 @@ shows "Needs Kerosene with World API (addon API 1.2)".
 WHICH ZIP
 ---------
 
-PedWar-0.4.0.zip
+PedWar-0.5.3.zip
     Just the addon. Pick this when Kerosene (with the World API) is already
     installed and you only want to update Ped War.
 
-PedWar-0.4.0-with-Kerosene-WorldAPI.zip
+PedWar-0.5.3-with-Kerosene-WorldAPI.zip
     Ped War plus a ready-to-drop Kerosene build: Kerosene.asi and its Kerosene\
-    data folder, built from upstream Kerosene 0.11.0-alpha plus the World API
+    data folder, built from upstream Kerosene 0.12.0-alpha plus the World API
     pull request (MIT). Pick this for a fresh install or when your Kerosene does
     not have the World API yet.
 
@@ -41,6 +41,11 @@ The bundled Kerosene is a convenience copy. Once the World API is in an
 official Kerosene release, delete Kerosene.asi and the Kerosene\ folder from
 your mods folder and install the official Kerosene release instead; keep
 PedWar.asi.
+
+Do not run Kerosene's update.bat or installer while you use the bundled build:
+they replace Kerosene.asi with a stock release that has no World API, and Ped
+War then shows "Needs Kerosene with World API". The updater keeps a copy of
+the replaced file under Kerosene-backup\ if that happens.
 
 
 INSTALL
@@ -114,5 +119,5 @@ LICENCES
 Ped War: MIT (see LICENSE).
 Bundled Kerosene: MIT (see LICENSE-Kerosene). Kerosene is
 Copyright (c) the Kerosene contributors, upstream https://github.com/ACDevkit/Kerosene.
-Ped War's bundled Kerosene is upstream 0.11.0-alpha plus the World API pull
+Ped War's bundled Kerosene is upstream 0.12.0-alpha plus the World API pull
 request; it is not an official Kerosene build.
