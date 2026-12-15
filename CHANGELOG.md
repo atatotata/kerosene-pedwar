@@ -63,6 +63,34 @@ Field fixes from the 12/15 session (6 wars, no crashes). Local only; not pushed.
   timeout fallback after 20 s when the plane is within 250 m of the zone (hard cap 45 s), and the log
   line reports horizontal distance and altitude instead of altitude alone.
 
+### Fixed (war 7 field evidence, 0.5.3 follow-up)
+
+- Slot leak and Endless deadlock: Kerosene's `ped_info` returns `KEROSENE_BAD_HANDLE` for dead or
+  killed peds. `pollFighters` treated that as "the game already dropped it", marked the fighter
+  `despawned` and never called `despawn`, so every fighter that died between polls kept its slot in
+  Kerosene's `world.peds` (limit 48) forever, even across wars. A faction at 0 alive then could not
+  get a wave, and cars failed with "vehicle or ped limit reached" at ~21 alive. Dead non-recruit
+  fighters now keep `despawned = false` (handle kept) so the corpse cleanup job or stop cleanup
+  despawns them; a dead recruit is released with its handle so its adopted slot is freed too. Also,
+  `updateWaves` and `updateCarWaves` no longer shut down for the rest of the war after one limit
+  hit: that wave ends, the next interval retries, so a faction at 0 alive in Endless gets
+  reinforcements as soon as slots are free.
+- Slot accounting log: when a wave is blocked (spawn limit hit, wave-skip, or car/air budget skip),
+  Ped War logs the owned-slot usage by kind: live fighters (recruited), dead awaiting despawn
+  (recruited), pending spawns, cleanup in flight, and car/air/transport crew pending.
+- Paradrop crew: a jump that `ped_parachute` refuses (target not yet taskable while still in the
+  plane) is retried up to 3 times instead of silently marking the crew member lost; every jump,
+  refusal, refusal-as-lost, and landing (chute state or 30 s wait timeout) is logged. State 0 and 1
+  crew are converted to fighters only once they are on the ground, and the "over the drop zone" line
+  reports horizontal distance.
+- Cars when the player teleports: if the new goal is more than 3x the radius away from the car, the
+  car unloads its crew where it is (log `car N: goal X m away (> 3x radius R m), unloading crew
+  instead of chasing`) and becomes cover; it no longer drives 2 km after the player. The relocate
+  pass then reclaims the freed fighters back to the player.
+- Telemetry gaps: the 9-19 s gaps in war 7 (05:21:17->26, 05:23:13->32) coincide with MapEsp's
+  tick log losing the same wall-seconds; Kerosene's tick did not run for those seconds (game
+  paused/focus loss). Not a blocking query in Ped War; no change needed.
+
 ## [0.5.2] - 2026-12-14
 
 Review fixes. Local only; not pushed.

@@ -240,6 +240,7 @@ bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false, g_recruitSca
 int g_recruitSerial = 0;          // 0.5.3: consistent recruit numbering in log lines
 int g_catchUpCount = 0;           // 0.5.3: follow-mode catch-up orders since the last telemetry line
 double g_catchUpTimer = 0.0;
+double g_slotLogTimer = -1e9;     // 0.5.3: rate limit for "spawn still at the limit" usage logs
 bool g_warEscalation = false;     // 0.5.3: escalation was on when this war started (summary is per war)
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
@@ -1285,10 +1286,47 @@ void commitBatch(std::vector<Fighter>& batch, unsigned epoch) {
     batch.clear();
 }
 
+// 0.5.3 (field evidence A): when a wave is blocked, show where the owned ped slots went.
+void slotUsageText(char* out, size_t cap) {
+    int live = 0, dead = 0, recruits = 0, deadRecruits = 0;
+    for (const Fighter& f : g_fighters) {
+        if (f.despawned) continue;
+        if (f.alive) {
+            ++live;
+            if (f.recruit) ++recruits;
+        } else {
+            ++dead;
+            if (f.recruit) ++deadRecruits;
+        }
+    }
+    int pending = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingMutex);
+        pending = int(g_pending.size());
+    }
+    std::snprintf(out, cap,
+                  "slot usage: owned %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
+                  "recruited) + %d pending spawns + %d cleanup in flight + %d car crews + %d air crews + %d "
+                  "transport crews",
+                  ownedPedCount(), worldPedLimit(), live, recruits, dead, deadRecruits, pending, g_cleanupPending.load(),
+                  carCrewPending(), airCrewPending(), transportCrewPending());
+}
+
 void noteSpawnLimit() {
-    if (g_spawnLimitHit.exchange(true)) return;
-    logf(KEROSENE_LOG_WARNING, "spawn hit Kerosene's world-ped limit %d; stopping this wave, not retrying",
-         worldPedLimit());
+    // The limit hit is no longer a permanent stop: the wave ends here and the next wave interval retries, so a
+    // faction at 0 alive in Endless mode gets reinforcements as soon as slots are free. The first hit logs a
+    // warning, later hits log the usage at most every 30 s.
+    const bool first = !g_spawnLimitHit.exchange(true);
+    if (!first && g_elapsed - g_slotLogTimer < 30.0) return;
+    g_slotLogTimer = g_elapsed;
+    char usage[320];
+    slotUsageText(usage, sizeof usage);
+    if (first)
+        logf(KEROSENE_LOG_WARNING,
+             "spawn hit Kerosene's world-ped limit %d; wave stopped, will retry next interval; %s", worldPedLimit(),
+             usage);
+    else
+        logf(KEROSENE_LOG_INFO, "spawn still at Kerosene's world-ped limit %d; %s", worldPedLimit(), usage);
 }
 
 // Jobs own a snapshot of the plan, so a stop/start while a spawn is in flight can never mix two wars. A job spawns
@@ -1363,7 +1401,7 @@ void startJob(void* user) {
         return;
     }
     if (g_api->post_job(g_api->context, "Ped War: deploy", startJob, ctx) != KEROSENE_OK) {
-        if (ctx->made == 0 && !g_spawnLimitHit.load()) g_spawnFailed = true;
+        if (ctx->made == 0 && !stopped) g_spawnFailed = true;
         delete ctx;
     }
 }
@@ -1796,8 +1834,12 @@ void carSpawnJob(void* user) {
                                                    crewCategory(ctx->type), &veh, peds, kCarCrewCap);
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
-            if (!g_carLimitHit.exchange(true))
-                logLine(KEROSENE_LOG_WARNING, "car: Kerosene's vehicle or ped limit reached; skipping the wave");
+            if (!g_carLimitHit.exchange(true)) {
+                char usage[320];
+                slotUsageText(usage, sizeof usage);
+                logf(KEROSENE_LOG_WARNING, "car: Kerosene's vehicle or ped limit reached; skipping the wave; %s",
+                     usage);
+            }
         } else {
             logf(KEROSENE_LOG_WARNING, "car spawn failed (%d)", int(made));
         }
@@ -2059,6 +2101,8 @@ KeroVec3 carGoal(int faction) {
     return clampToZone(g_anchor[f], float(g_radius));
 }
 
+void abandonCar(CarRun& c, const char* why);  // 0.5.3: used by carWatch when the goal is too far away
+
 void carWatch(CarRun& c) {
     KeroVehicleInfoV1 info{};
     info.size = sizeof info;
@@ -2078,6 +2122,15 @@ void carWatch(CarRun& c) {
     // 0.4.1: re-read the goal on every watch so follow mode moves the fight, but refuse a >150 m jump.
     // 0.5.2: a jump that persists for 2 checks or 6 s is a real move/teleport, so re-adopt the new goal.
     const KeroVec3 ng = carGoal(c.faction);
+    // 0.5.3 (field evidence C): if the player teleported and the new goal is more than 3x radius away from the
+    // car, do not chase it: unload the crew here (the car becomes cover and the cover cap retires it) and let the
+    // relocate pass reclaim the freed fighters near the player.
+    if (c.state == CAR_DRIVE && dist3(c.pos, ng) > 3.f * float(g_radius)) {
+        logf(KEROSENE_LOG_INFO, "car %d: goal %.0f m away (> 3x radius %d m), unloading crew instead of chasing",
+             c.index, double(dist3(c.pos, ng)), g_radius);
+        abandonCar(c, "goal too far");
+        return;
+    }
     if (c.hasGoal && dist3(ng, c.goal) > kCarGoalJump) {
         if (c.goalJumpChecks == 0) c.goalJumpSince = g_elapsed;
         ++c.goalJumpChecks;
@@ -2215,6 +2268,10 @@ void updateCars(double dt) {
             if (c.watchTimer >= kCarWatchSeconds) {
                 c.watchTimer = 0.0;
                 carWatch(c);
+                if (c.state == CAR_EMPTY) {  // 0.5.3: goal too far, crew already unloaded
+                    ++i;
+                    continue;
+                }
                 if (!c.exists) {
                     abandonCar(c, "vehicle gone");
                     ++i;
@@ -2659,7 +2716,9 @@ struct TransportRun {
     int phase = TP_DRIVE;
     double timer = 0.0, watchTimer = 0.0, stallTimer = 0.0, jumpTimer = 0.0, logTimer = 0.0;
     int jumped = 0;
-    unsigned char crewState[kTrCrewCap] = {};  // 0 in vehicle, 1 jumping, 2 landed, 3 dead
+    unsigned char crewState[kTrCrewCap] = {};  // 0 in vehicle, 1 jumping, 4 on the ground, 2 converted, 3 dead
+    int jumpsOk = 0;   // 0.5.3: crew that left the plane under a chute (logged once at the end of TP_JUMP)
+    int jumpTries = 0;
     KeroVec3 target{};
     KeroVec3 land{};
     KeroVec3 goal{};
@@ -3059,10 +3118,24 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
     if (t.crewConverted) return;
     int added = 0;
     for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i) {
-        if (!handleValid(t.crew[i]) || t.crewState[i] >= 2) continue;
+        // 0.5.3 fix (field evidence B): crewState 2 (landed / jumped and converted) was skipped here after
+        // TP_WAIT had already marked it 2, so every paradrop unloaded 0/N and its crew was despawned with the
+        // plane. Now only converted (2), dead (3) and still-airborne (1) members are skipped; a crew member
+        // whose chute has landed is in state 4 and is converted and counted as a fighter.
+        if (!handleValid(t.crew[i])) continue;
+        if (t.crewState[i] == 2 || t.crewState[i] == 3 || t.crewState[i] == 1) continue;
+        if (t.type == TR_DROP && t.crewState[i] != 4) continue;
         KeroPedInfoV1 info{};
         info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, t.crew[i], &info) != KEROSENE_OK || !info.alive) continue;
+        if (g_api->ped_info(g_api->context, t.crew[i], &info) != KEROSENE_OK || !info.alive) {
+            if (t.crewState[i] == 1) {
+                t.crewState[i] = 3;
+                ++g_trFall[t.type];
+                logf(KEROSENE_LOG_WARNING, "transport %d (%s): crew %d died before landing", t.index,
+                     transportName(t.type), i);
+            }
+            continue;
+        }
         Fighter f{};
         f.h = t.crew[i];
         f.faction = t.faction;
@@ -3075,6 +3148,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         configureFighter(f);
         armOrQueue(f.h, f.type);
         g_fighters.push_back(f);
+        t.crewState[i] = 2;  // handed over to the fighter list: never despawned as transport crew again
         ++added;
         ++g_spawnedTotal;
         g_api->ped_go_to(g_api->context, f.h, where, 1.5f);
@@ -3089,9 +3163,11 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
 
 void despawnTransport(TransportRun& t) {
     if (!g_api) return;
-    if (!t.crewConverted)
-        for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i)
-            if (handleValid(t.crew[i])) g_api->despawn(g_api->context, t.crew[i]);
+    // Unconverted crew are despawned with the plane; dead crew (state 3) are despawned even after conversion so
+    // their Kerosene world-ped slot is freed (converted live crew are ordinary fighters now).
+    for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i)
+        if (handleValid(t.crew[i]) && (!t.crewConverted || t.crewState[i] == 3))
+            g_api->despawn(g_api->context, t.crew[i]);
     if (handleValid(t.veh)) g_api->despawn(g_api->context, t.veh);
     t.veh = KeroHandle{};
 }
@@ -3310,18 +3386,45 @@ void updateTransports(double dt) {
                 t.jumpTimer -= kDropJumpGap;
                 const int c = t.jumped;
                 ++t.jumped;
-                if (!handleValid(t.crew[c])) continue;
-                if (g_api->ped_parachute(g_api->context, t.crew[c]) == KEROSENE_OK)
-                    t.crewState[c] = 1;
-                else
+                if (!handleValid(t.crew[c])) {
                     t.crewState[c] = 3;
+                    logf(KEROSENE_LOG_WARNING, "transport %d (%s): crew %d has no valid handle at the drop",
+                         t.index, transportName(t.type), c);
+                    continue;
+                }
+                // 0.5.3: every jump is logged; ped_parachute is the World API call that also takes the ped out of
+                // the plane. A refused jump is retried up to 3 times, then the member counts as a fall death.
+                const int32_t rc = g_api->ped_parachute(g_api->context, t.crew[c]);
+                if (rc == KEROSENE_OK) {
+                    t.crewState[c] = 1;
+                    ++t.jumpsOk;
+                    logf(KEROSENE_LOG_INFO, "transport %d (%s): crew %d jumped at %.0f m from the zone (alt %.0f m)",
+                         t.index, transportName(t.type), c, double(dist3(t.pos, t.goal)), double(t.height));
+                } else if (++t.jumpTries > 3) {
+                    t.crewState[c] = 3;
+                    ++g_trFall[t.type];
+                    logf(KEROSENE_LOG_WARNING,
+                         "transport %d (%s): crew %d could not jump (ped_parachute %d), counted as lost",
+                         t.index, transportName(t.type), c, int(rc));
+                } else {
+                    --t.jumped;  // retry this member on the next gap
+                    logf(KEROSENE_LOG_INFO,
+                         "transport %d (%s): crew %d jump refused (%d), retrying", t.index,
+                         transportName(t.type), c, int(rc));
+                    break;
+                }
+                t.jumpTries = 0;
             }
             if (t.jumped >= t.crewCount) {
                 t.phase = TP_WAIT;
                 t.timer = 0.0;
                 t.jumpTimer = 0.0;
+                logf(KEROSENE_LOG_INFO, "transport %d (%s): all crew left the plane (%d jumped, %d refused)",
+                     t.index, transportName(t.type), t.jumpsOk, t.crewCount - t.jumpsOk);
             }
         } else if (t.phase == TP_WAIT) {
+            // 0.5.3: count each crew member down and convert the fighter as soon as it lands; the transport ends
+            // when nobody is still airborne, or after 30 s in the drop zone, and the result is always logged.
             int pending = 0;
             for (int c = 0; c < t.crewCount && c < kTrCrewCap; ++c) {
                 if (t.crewState[c] == 2 || t.crewState[c] == 3) continue;
@@ -3339,15 +3442,19 @@ void updateTransports(double dt) {
                     continue;
                 }
                 const int32_t state = g_api->ped_parachute_state(g_api->context, t.crew[c]);
-                if (state == 3) {
-                    t.crewState[c] = 2;
+                // 3 = landed; -1 = not parachuting (never left the plane / already down): both count as landed,
+                // and a 30 s timeout in the drop zone converts anyone still reported as airborne.
+                if (state == 3 || (state < 0 && t.timer >= 3.0) || t.timer >= 30.0) {
+                    t.crewState[c] = 4;  // on the ground, ready to be counted as a fighter
                     transportCrewToFighters(t, t.goal);
+                    logf(KEROSENE_LOG_INFO,
+                         "transport %d (%s): crew %d on the ground after %.0f s (chute state %d), counted as a fighter",
+                         t.index, transportName(t.type), c, t.timer, int(state));
                 } else {
                     ++pending;
                 }
             }
             if (pending == 0) {
-                // Anything still airborne after the plane leaves is converted on the next poll.
                 transportCrewToFighters(t, t.goal);
                 t.phase = TP_DONE;
                 t.timer = 0.0;
@@ -3364,9 +3471,7 @@ void updateTransports(double dt) {
                 g_api->despawn(g_api->context, t.veh);
                 t.veh = KeroHandle{};
             }
-            if (!t.crewConverted)
-                for (int c = 0; c < t.crewCount && c < kTrCrewCap; ++c)
-                    if (handleValid(t.crew[c]) && t.crewState[c] != 2) g_api->despawn(g_api->context, t.crew[c]);
+            despawnTransport(t);  // unconverted and dead crew + plane; converted crew are fighters now
             g_transports.erase(g_transports.begin() + std::ptrdiff_t(i));
             continue;
         }
@@ -3378,7 +3483,8 @@ void updateCarWaves(double dt) {
     const bool anyTransport =
         g_trBoatWaves || g_trDropWaves || g_trPlaneWaves || g_trTrainWaves;
     if ((!g_carWaves && !anyTransport) || !hasCars()) return;
-    if (g_carLimitHit.load()) return;
+    // 0.5.3: a limit hit no longer disables car waves for the rest of the war; each interval retries (the
+    // warning in carSpawnJob is logged once per war).
     g_carTimer += dt;
     if (g_carTimer < double(g_carInterval)) return;
     g_carTimer = 0.0;
@@ -3429,8 +3535,11 @@ void updateCarWaves(double dt) {
             logf(KEROSENE_LOG_INFO, "car wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
         else if (slots <= 0)
             logf(KEROSENE_LOG_INFO, "car wave skipped: max cars alive (%d/%d)", activeCars, maxCars);
-        else
-            logf(KEROSENE_LOG_INFO, "car wave skipped: ped budget (%d/%d)", ownedPedCount(), cap);
+        else {
+            char usage[320];
+            slotUsageText(usage, sizeof usage);
+            logf(KEROSENE_LOG_INFO, "car wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
+        }
         return;
     }
 
@@ -3548,7 +3657,9 @@ void updateAirWaves(double dt) {
     const int room =
         cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
     if (room < kAirCrewWanted) {
-        logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d)", ownedPedCount(), cap);
+        char usage[320];
+        slotUsageText(usage, sizeof usage);
+        logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
         return;
     }
     int totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
@@ -3930,6 +4041,7 @@ void startWar() {
     g_recruitSerial = 0;
     g_catchUpCount = 0;
     g_catchUpTimer = 0.0;
+    g_slotLogTimer = -1e9;
     g_warEscalation = g_escalation != 0;  // per-war snapshot for the summary
     clearAaRoles();
     g_aaTimer = 0.0;
@@ -4362,23 +4474,27 @@ void pollFighters() {
         info.size = sizeof info;
         const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
         if (rc == KEROSENE_BAD_HANDLE) {
+            // 0.5.3 fix (0.5.3 field evidence A): Kerosene's ped_info returns BAD_HANDLE for a DEAD ped, not just
+            // for one that vanished. The ped is still in Kerosene's world.peds list and only api_despawn frees
+            // that slot, so a dead fighter must NOT be marked despawned here: it keeps its handle and
+            // despawnCorpses() (cleanup job) or stopWar's cleanup despawns it. Marking it despawned leaked the
+            // slot forever (48 world peds with ~21 alive, waves and cars blocked, Endless deadlock).
             if (f.alive) {
                 if (f.recruit && !f.despawned) {
-                    // The handle is gone, so there is no side to restore or ped_release to make: count the death
-                    // only and let releaseRecruit drop the blip. Zero the handle so the release skips it (0.5.2).
-                    f.h = KEROSENE_HANDLE_NONE;
+                    // Keep the handle: releaseRecruit calls ped_release, which drops the dead ped from Kerosene's
+                    // adopted list (skipping it leaked adopted slots too). A dead adopted ped is not despawned.
                     releaseRecruit(f, "lost", true);
                 }
                 f.alive = false;
                 f.hp = 0.f;
                 f.deadSince = g_elapsed;
-                f.despawned = true;  // the game already dropped it; no slot left to free
+                if (f.recruit) f.despawned = true;  // released back to the game; not one of our world.peds
                 recordDeath(f.faction);
+                markCombatActivityNear(f.pos);
                 removeBlip(f);
                 freeSpawnSlot(f);
-            } else {
-                f.despawned = true;
             }
+            // Already dead (waiting for the corpse job): leave it alone, despawnCorpses/cleanup still owns it.
             continue;
         }
         if (rc != KEROSENE_OK) continue;
@@ -4748,7 +4864,8 @@ void pursuitPass(double dt) {
 
 void updateWaves(double dt) {
     if (!g_waves) return;
-    if (g_spawnLimitHit.load()) return;  // the cap was hit: do not keep retrying in a loop
+    // 0.5.3: hitting Kerosene's ped limit only ended that wave; the next interval retries (the old permanent
+    // g_spawnLimitHit return here deadlocked Endless wars with one faction at 0 alive).
     g_waveTimer += dt;
     if (g_waveTimer < double(g_waveInterval)) return;
     g_waveTimer = 0.0;
@@ -4760,10 +4877,13 @@ void updateWaves(double dt) {
     const int roomTotal = g_effectiveCap - owned - carCrewPending() - airCrewPending() - transportCrewPending();
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
     if (count <= 0) {
-        if (!g_waveSkipLogged) {
+        if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
             g_waveSkipLogged = true;
-            logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d", alive, g_effectiveMaxAlive, owned,
-                 g_effectiveCap);
+            g_slotLogTimer = g_elapsed;
+            char usage[320];
+            slotUsageText(usage, sizeof usage);
+            logf(KEROSENE_LOG_INFO, "wave skipped: alive %d/%d, owned %d/%d; %s", alive, g_effectiveMaxAlive, owned,
+                 g_effectiveCap, usage);
         }
         return;
     }
