@@ -7,7 +7,7 @@ Kerosene World API (addon ABI 1.2).
 
 ## [0.5.3] - 2026-12-15
 
-Field fixes from the 12/15 session (6 wars, no crashes). Local only; not pushed.
+Field fixes from the 12/15 session (6 wars, no crashes).
 
 ### Fixed
 
@@ -93,7 +93,7 @@ Field fixes from the 12/15 session (6 wars, no crashes). Local only; not pushed.
 
 ## [0.5.2] - 2026-12-14
 
-Review fixes. Local only; not pushed.
+Review fixes.
 
 ### Fixed
 
@@ -127,7 +127,7 @@ Review fixes. Local only; not pushed.
 
 ## [0.5.1] - 2026-12-14
 
-Crash and behaviour fixes from the handoff review. Local only; not pushed.
+Crash and behaviour fixes from the handoff review.
 
 ### Fixed
 
