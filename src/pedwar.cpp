@@ -189,6 +189,7 @@ struct Fighter {
     bool adopted = false;     // ped_adopt succeeded
     uint32_t homeSide = 0;    // restored on release in the no-adopt fallback
     uint64_t model = 0;
+    int recruitNo = 0;        // 0.5.3: per-war sequence number for log lines (stable across releases)
     bool aaRole = false;      // 0.5.0: assigned to a non-law anti-air crew
 };
 
@@ -235,10 +236,16 @@ int g_recruitsLaw = 0, g_recruitsGang = 0;
 // Unique peds adopted this war, so a ped released and adopted again is not counted twice.
 std::vector<KeroHandle> g_recruitAdoptedHandles;
 double g_recruitTimer = 0.0, g_recruitLogTimer = -1e9;
-bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false;
+bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false, g_recruitScanLogged = false;
+int g_recruitSerial = 0;          // 0.5.3: consistent recruit numbering in log lines
+int g_catchUpCount = 0;           // 0.5.3: follow-mode catch-up orders since the last telemetry line
+double g_catchUpTimer = 0.0;
+bool g_warEscalation = false;     // 0.5.3: escalation was on when this war started (summary is per war)
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
+bool aaAssignedTo(int airIndex);  // 0.5.3: any AA crew currently assigned to this aircraft
+int g_aaGunners = 0, g_aaDowned = 0;  // anti-air counters (defined here: updateAircraft counts shot-down aircraft)
 int g_stalemateDeaths = 0;
 float g_stalemateHp = -1.f;
 double g_lastDeathTime = 0.0;
@@ -325,6 +332,8 @@ constexpr double kCarUnloadSeconds = 2.0;
 constexpr double kCarStageEvery = 10.0;      // re-stage at least this often
 constexpr double kCarStageMinGap = 2.0;      // never more than one stage order per car in this window
 constexpr float kCarGoalJump = 150.f;        // a goal that moved this far between checks is ignored
+constexpr double kCarFinalPushSeconds = 30.0;  // 0.5.3: one straight-to-goal window after the give-up check
+constexpr float kCarFinalPushNear = 60.f;      // 0.5.3: unload on give-up only within this distance of the goal
 
 enum CarState { CAR_SETTLE = 0, CAR_DRIVE, CAR_UNLOAD, CAR_EMPTY };
 
@@ -364,6 +373,8 @@ struct CarRun {
     float checkDist = 1e9f;       // best distance 20 s ago, for the 60 s give-up rule
     double checkTime = 0.0;
     double slowTimer = 0.0;       // stopped under 2 m/s within 80 m
+    bool finalPush = false;       // 0.5.3: gave up far from the goal, driving straight at it for 30 s
+    double finalPushAt = 0.0;
     char model[32] = {};
 };
 
@@ -422,7 +433,7 @@ const uint32_t kTierWeapons[5][5] = {
     {0x23046C43u, 0xD61F5F2Du, 0x886950ECu, 0x47DA1DB2u, 0u},
     {0xA13BCF8Eu, 0x298D4E30u, 0x88996B66u, 0xD25BA34Bu, 0u},
     {0xA8E92E55u, 0xA1A410AFu, 0x534C170Au, 0x9A4E3D8Bu, 0xD1882243u},
-    {0xFFE8A461u, 0x1FEF3CBDu, 0xBC1A27DBu, 0xC24E18BFu, 0x517AB3F0u},
+    {0xD1882243u, 0x1FEF3CBDu, 0xBC1A27DBu, 0xC24E18BFu, 0x517AB3F0u},
 };
 const int kTierWeaponCount[5] = {4, 4, 4, 5, 5};
 
@@ -1162,8 +1173,10 @@ void noteCoverStyleHint() {
 
 // Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
 // which callers must treat as "stop this wave", not "retry".
+// allowCover = false for wave/relocate spawns: PREFER_COVER collects six candidates and spends placement probes,
+// which is what made large-radius reinforcement waves hit Kerosene's 0.8 s spawn budget (0.5.3).
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
-                 float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch,
+                 float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch, bool allowCover,
                  std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
     const char* name = plan.models[modelIndex % plan.modelCount];
@@ -1184,7 +1197,7 @@ int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const Ker
     q.max_radius = maxRadius;
     q.enemy = KEROSENE_HANDLE_NONE;
     setSpawnHints(q, serial * 2654435761u);
-    if (coverActive()) {
+    if (allowCover && coverActive()) {
         const int enemy = nearestEnemyFaction(faction, anchor, anchors);
         if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
     }
@@ -1313,7 +1326,7 @@ void startJob(void* user) {
                 continue;
             }
             const int32_t rc = spawnOne(p, ctx->k, ctx->fi, ctx->anchors[ctx->fi], float(g_spawnMin),
-                                        float(g_spawnMax), ctx->anchors, epoch, batch);
+                                        float(g_spawnMax), ctx->anchors, epoch, true, batch);
             ++ctx->k;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -1326,7 +1339,7 @@ void startJob(void* user) {
             }
         } else if (ctx->animalsDone < ctx->animals) {
             const int32_t rc = spawnOne(ctx->animalPlan, ctx->animalsDone, kAnimalFaction, ctx->centre,
-                                        ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, batch);
+                                        ctx->minRadius, ctx->maxRadius, ctx->anchors, epoch, false, batch);
             ++ctx->animalsDone;
             if (rc == KEROSENE_LIMIT) {
                 noteSpawnLimit();
@@ -1377,7 +1390,7 @@ void waveJob(void* user) {
     while (inBatch < kSpawnBatch && ctx->done < ctx->count && !stopped && !g_cancelSpawn &&
            epoch == g_warEpoch.load()) {
         const int32_t rc = spawnOne(ctx->plan, ctx->modelOffset + ctx->done, ctx->faction, ctx->anchor,
-                                    float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, batch);
+                                    float(g_spawnMin), float(g_spawnMax), ctx->anchors, epoch, false, batch);
         ++ctx->done;
         if (rc == KEROSENE_LIMIT) {
             noteSpawnLimit();
@@ -1396,15 +1409,38 @@ void waveJob(void* user) {
     if (g_api->post_job(g_api->context, "Ped War: reinforcements", waveJob, ctx) != KEROSENE_OK) delete ctx;
 }
 
-// ---- follow-mode relocate (0.5.1) ----------------------------------------------------------------
-// Every second: fighters that drifted beyond 0.9x the radius are walked back to their faction anchor; ones beyond
-// 2x the radius are reclaimed (recruits released, owned peds despawned) and respawned on the new ring within budget.
+// ---- follow-mode relocate (0.5.1, softened in 0.5.3) ---------------------------------------------
+// Every 2 s catchUpPass() sends on-foot fighters beyond 0.6x the radius (not engaged, pursuing or in a vehicle) at
+// a run pace toward a point between their anchor and the player. Reclaiming (despawn + respawn) only happens
+// beyond 2.5x the radius, at most 6 fighters per pass, and is logged as relocate: reclaimed ...
+constexpr int kReclaimPerPass = 6;
+constexpr float kReclaimFactor = 2.5f;
+constexpr float kCatchUpFactor = 0.6f;
+constexpr float kCatchUpRunSpeed = 4.0f;  // m/s: the API takes a speed, not a walk/run flag
+
+void catchUpPass() {
+    const float r = float(g_radius);
+    const float limit = r * kCatchUpFactor;
+    const float engage = float(g_engageRange);
+    for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing) continue;
+        if (dist3(f.pos, g_zoneCentre) <= limit) continue;
+        if (nearestEnemyDistance(f) <= engage) continue;  // engaged: it is where the fight is
+        const KeroVec3 home =
+            (f.faction >= 0 && f.faction < g_planCount) ? g_anchor[f.faction] : g_zoneCentre;
+        KeroVec3 at{};
+        at.x = (home.x + g_zoneCentre.x) * 0.5f;
+        at.y = (home.y + g_zoneCentre.y) * 0.5f;
+        at.z = (home.z + g_zoneCentre.z) * 0.5f;
+        if (g_api->ped_go_to(g_api->context, f.h, at, kCatchUpRunSpeed) == KEROSENE_OK) ++g_catchUpCount;
+    }
+}
+
 void relocatePass() {
     const float r = float(g_radius);
-    // Leash must clear the engage range so pursuit still has room to run at small radii (0.5.2).
-    const float leash = std::max(r * 0.9f, float(g_engageRange) + 20.f);
     std::vector<Fighter> doomed;
     int missing[kSideCount] = {};
+    int reclaimed = 0;
     for (size_t i = 0; i < g_fighters.size();) {
         Fighter& f = g_fighters[i];
         if (!f.alive || f.despawned) {
@@ -1412,27 +1448,18 @@ void relocatePass() {
             continue;
         }
         const float d = dist3(f.pos, g_zoneCentre);
-        if (d > r * 2.f) {
-            // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals and
-            // AA gunners are left alone until they unload (same guard as the leash below). 0.5.2.
-            if (f.inVehicle || f.animal || f.aaRole) {
-                ++i;
-                continue;
-            }
+        // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals and
+        // AA gunners are left alone until they unload. At most kReclaimPerPass per pass (0.5.3).
+        if (d > r * kReclaimFactor && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
                 doomed.push_back(f);
                 if (f.faction >= 0 && f.faction < kSideCount) ++missing[f.faction];
             }
+            ++reclaimed;
             g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
             continue;
-        }
-        // Walk stragglers back, but not fighters pursuing or already engaged: they are where the fight is.
-        if (d > leash && !f.inVehicle && !f.animal && !f.aaRole && !f.pursuing &&
-            nearestEnemyDistance(f) > float(g_engageRange)) {
-            const KeroVec3 at = (f.faction >= 0 && f.faction < g_planCount) ? g_anchor[f.faction] : g_zoneCentre;
-            g_api->ped_go_to(g_api->context, f.h, at, 1.0f);
         }
         ++i;
     }
@@ -1544,7 +1571,8 @@ void removeBlip(Fighter& f) {
 // ---- war lifecycle ------------------------------------------------------------------------------
 void configureFighter(Fighter& f) {
     if (f.configured || !g_api) return;
-    if (g_sides[f.faction]) g_api->ped_set_side(g_api->context, f.h, g_sides[f.faction]);
+    if (f.faction >= 0 && f.faction < kSideCount && g_sides[f.faction])
+        g_api->ped_set_side(g_api->context, f.h, g_sides[f.faction]);
     if (!f.animal) g_api->ped_combat_style(g_api->context, f.h, combatPreset());
     if (!f.animal && hasPedAccuracy() && f.accuracy >= 0) {
         if (g_api->ped_accuracy(g_api->context, f.h, clampInt(f.accuracy, 0, 100)) == KEROSENE_OK)
@@ -1653,14 +1681,17 @@ void removeCarBlip(CarRun& c) {
     c.blip = 0;
 }
 
-// A road node around a point in the reinforced faction's sector direction, 40-200 m from the player. The search
-// centre sits well out so even a node at the near edge of the 40 m ring is outside the old 60 m ring.
-bool findCarNode(const KeroVec3& zone, float sectorAngle, float radius, uint32_t seed, KeroVec3* pos,
+// 0.5.3: a road node 60-150 m from the zone centre toward the faction anchor: the search centre is the
+// faction anchor (clamped to 105 m) and the 45 m road ring is checked against the 60-150 m band, so cars never
+// spawn 200+ m out and have to cross the whole zone before the fight.
+bool findCarNode(const KeroVec3& zone, const KeroVec3& anchor, float sectorAngle, uint32_t seed, KeroVec3* pos,
                  float* heading) {
-    const float dist = clampf(radius, 80.f, 160.f);
+    const float anchorDist = dist3(anchor, zone);
+    const float aim = clampf(anchorDist > 1.f ? anchorDist : 105.f, 75.f, 105.f);
+    const float dirX = std::cos(sectorAngle), dirY = std::sin(sectorAngle);
     KeroVec3 at{};
-    at.x = zone.x + std::cos(sectorAngle) * dist;
-    at.y = zone.y + std::sin(sectorAngle) * dist;
+    at.x = zone.x + dirX * aim;
+    at.y = zone.y + dirY * aim;
     at.z = zone.z;
     KeroSpawnQuery q{};
     q.size = sizeof q;
@@ -1668,10 +1699,13 @@ bool findCarNode(const KeroVec3& zone, float sectorAngle, float radius, uint32_t
     q.flags = KEROSENE_SPAWN_OUT_OF_SIGHT | KEROSENE_SPAWN_USE_PLACEMENT;
     q.centre = at;
     q.min_radius = 0.f;
-    q.max_radius = 40.f;
+    q.max_radius = 45.f;
     q.enemy = KEROSENE_HANDLE_NONE;
     setSpawnHints(q, seed);
-    return g_api->find_road_spawn(g_api->context, &q, pos, heading) == KEROSENE_OK;
+    if (g_api->find_road_spawn(g_api->context, &q, pos, heading) != KEROSENE_OK) return false;
+    const float dx = pos->x - zone.x, dy = pos->y - zone.y;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    return d >= 60.f && d <= 150.f;
 }
 
 // Cars in one wave must not share (or nearly share) a node: reserve each chosen node until the war ends.
@@ -1738,8 +1772,9 @@ void carSpawnJob(void* user) {
         }
     }
     // Take the first valid node the search returns; reserveCarNode only rejects a node another car already holds.
+    // 0.5.3: node is 60-150 m from the zone centre toward the faction anchor (ctx->anchor).
     const bool gotNode =
-        findCarNode(ctx->centre, angle, ctx->radius, ctx->seed + unsigned(ctx->attempt) * 7919u, &pos, &heading) &&
+        findCarNode(ctx->centre, ctx->anchor, angle, ctx->seed + unsigned(ctx->attempt) * 7919u, &pos, &heading) &&
         reserveCarNode(pos);
     if (!gotNode) {
         ++ctx->attempt;
@@ -1747,7 +1782,7 @@ void carSpawnJob(void* user) {
             repost();
             return;
         }
-        logf(KEROSENE_LOG_WARNING, "car: no free road node 40-200 m from the zone (own/neighbour/any sector)");
+        logf(KEROSENE_LOG_WARNING, "car: no free road node 60-150 m from the zone (own/neighbour/any sector)");
         abandon();
         return;
     }
@@ -2018,6 +2053,8 @@ KeroVec3 clampToZone(const KeroVec3& p, float maxDist) {
 
 // The car's arrival point: the live faction anchor, clamped to the zone radius from the centre.
 KeroVec3 carGoal(int faction) {
+    // 0.5.3: the police pseudo-faction (5) has no anchor; its cars drive at the zone centre itself.
+    if (faction == kPoliceFaction) return clampToZone(g_zoneCentre, float(g_radius));
     const int f = faction >= 0 && faction < kMaxFactions ? faction : 0;
     return clampToZone(g_anchor[f], float(g_radius));
 }
@@ -2144,7 +2181,21 @@ void updateCars(double dt) {
                          c.stateTimer);
                 }
                 if (!c.driverOk) {
-                    ++i;  // keep waiting: the first drive order goes out only once a driver is seated
+                    // 0.5.3: the driver died right after spawn. The World API has no seat/driver-set call (only
+                    // spawn_vehicle_crew, vehicle_unload, vehicle_info, ped_leave_vehicle), so the next crew member
+                    // cannot be put in the seat: log it and unload the living crew to walk the rest of the way.
+                    int aliveCrew = 0;
+                    for (int k = 0; k < c.crewCount && k < kCarCrewCap; ++k) {
+                        if (!handleValid(c.crew[k])) continue;
+                        KeroPedInfoV1 pi{};
+                        pi.size = sizeof pi;
+                        if (g_api->ped_info(g_api->context, c.crew[k], &pi) == KEROSENE_OK && pi.alive) ++aliveCrew;
+                    }
+                    logf(KEROSENE_LOG_INFO,
+                         "car %d: no driver after 3 s, %d crew alive; no seat API, unloading to walk", c.index,
+                         aliveCrew);
+                    abandonCar(c, "driver none after 3 s");
+                    ++i;
                     continue;
                 }
                 c.state = CAR_DRIVE;
@@ -2197,13 +2248,45 @@ void updateCars(double dt) {
                     ++i;
                     continue;
                 }
+                // 0.5.3: on give-up unload only within 60 m of the goal; otherwise keep driving straight at the goal
+                // for one more 30 s window (finalPush) and unload when that window ends.
                 if (c.driveTime >= kCarGiveUpSeconds && (c.bestDist - c.checkDist) < 10.f) {
-                    endCarDrive(c, false);
-                    ++i;
-                    continue;
+                    if (dgoal <= kCarFinalPushNear) {
+                        endCarDrive(c, false);
+                        ++i;
+                        continue;
+                    }
+                    if (!c.finalPush) {
+                        c.finalPush = true;
+                        c.finalPushAt = g_elapsed;
+                        c.stageTimer = 0.0;
+                        logf(KEROSENE_LOG_INFO,
+                             "car %d: gave up %.0f m out; driving straight at the goal for %.0f s more", c.index,
+                             double(dgoal), kCarFinalPushSeconds);
+                        if (g_elapsed - c.lastStageAt >= kCarStageMinGap) {
+                            c.lastStageAt = g_elapsed;
+                            c.target = c.goal;
+                            issueCarDrive(c, c.goal);
+                        }
+                        ++i;
+                        continue;
+                    }
+                    if (g_elapsed - c.finalPushAt >= kCarFinalPushSeconds) {
+                        endCarDrive(c, false);
+                        ++i;
+                        continue;
+                    }
                 }
                 // 0.4.1: re-stage every 10 s or once the stage is reached; requestCarStage enforces the 2 s gap.
-                if (!c.planning && (c.stageTimer >= kCarStageEvery || dist3(c.pos, c.target) <= 15.f)) {
+                if (c.finalPush) {
+                    // Straight at the goal, re-issued every 10 s, still at least 2 s apart.
+                    if (c.stageTimer >= kCarStageEvery && g_elapsed - c.lastStageAt >= kCarStageMinGap) {
+                        c.stageTimer = 0.0;
+                        c.lastStageAt = g_elapsed;
+                        c.target = c.goal;
+                        issueCarDrive(c, c.goal);
+                    }
+                } else if (!c.planning && (c.stageTimer >= kCarStageEvery || dist3(c.pos, c.target) <= 15.f)) {
                     c.stageTimer = 0.0;
                     requestCarStage(c);
                 }
@@ -2463,12 +2546,15 @@ void updateAircraft(double dt) {
         a.taskTimer += dt;
         a.watchTimer += dt;
         bool remove = false;
+        bool vehicleGone = false;  // 0.5.3: vehicle despawned/destroyed vs pilot death vs low-altitude removal
+        bool pilotDead = false;
         if (a.watchTimer >= 1.0) {
             a.watchTimer = 0.0;
             KeroVehicleInfoV1 info{};
             info.size = sizeof info;
             if (g_api->vehicle_info(g_api->context, a.veh, &info) != KEROSENE_OK || !info.exists) {
                 remove = true;
+                vehicleGone = true;
             } else {
                 a.exists = true;
                 a.pos = info.pos;
@@ -2485,7 +2571,10 @@ void updateAircraft(double dt) {
                     a.pilotLogged = true;
                     logf(KEROSENE_LOG_INFO, "air %d: pilot %s", a.index, a.pilotOk ? "ok" : "dead");
                 }
-                if (!a.pilotOk) remove = true;  // lost
+                if (!a.pilotOk) {
+                    remove = true;  // lost
+                    pilotDead = true;
+                }
                 if (!remove && a.state != AIR_LAND && a.state != AIR_RAPPEL && h >= 0.f && h < 2.f) {
                     a.lowTimer += 1.0;
                     if (a.lowTimer >= kAirLowSeconds) remove = true;
@@ -2495,8 +2584,19 @@ void updateAircraft(double dt) {
             }
         }
         if (remove) {
-            logf(KEROSENE_LOG_INFO, "air %d: lost (pilot %s, alt %.0f m)", a.index, a.pilotOk ? "ok" : "dead",
-                 double(a.altitude));
+            // 0.5.3: one "air N lost" line per aircraft, and the wording says when AA gunners were on it. The
+            // anti-air pass no longer logs or counts a lost aircraft itself (it only logs "left the AA range").
+            const bool destroyed = vehicleGone || pilotDead;
+            const bool shotDown = destroyed && aaAssignedTo(a.index);
+            if (shotDown) {
+                ++g_aaDowned;
+                logf(KEROSENE_LOG_INFO, "air %d lost (shot down)", a.index);
+            } else if (destroyed) {
+                logf(KEROSENE_LOG_INFO, "air %d lost (destroyed)", a.index);
+            } else {
+                logf(KEROSENE_LOG_INFO, "air %d: lost (low altitude, pilot %s, alt %.0f m)", a.index,
+                     a.pilotOk ? "ok" : "dead", double(a.altitude));
+            }
             despawnAircraft(a, nullptr, true);
             g_aircraft.erase(g_aircraft.begin() + long(i));
             continue;
@@ -3141,11 +3241,24 @@ void updateTransports(double dt) {
                     ++g_trGaveUp[t.type];
                 }
             } else if (t.type == TR_DROP) {
-                const float d = std::sqrt((t.pos.x - t.goal.x) * (t.pos.x - t.goal.x) +
-                                          (t.pos.y - t.goal.y) * (t.pos.y - t.goal.y));
-                if (d <= 45.f || t.timer >= 30.0) {
-                    logf(KEROSENE_LOG_INFO, "transport %d (paradrop): over the drop zone at %.0f m", t.index,
-                         double(t.height));
+                // 0.5.3: the drop triggers on horizontal distance alone (<= 80 m), whatever the altitude; the old
+                // 45 m test never matched because the plane orbits/overshoots the goal point. If the plane has not
+                // come within 80 m after 20 s but is near the zone (<= 250 m), drop anyway; hard cap 45 s.
+                const float dx = t.pos.x - t.goal.x, dy = t.pos.y - t.goal.y;
+                const float d = std::sqrt(dx * dx + dy * dy);
+                const bool over = d <= 80.f;
+                const bool timeoutNear = t.timer >= 20.0 && d <= 250.f;
+                const bool hard = t.timer >= 45.0;
+                if (over || timeoutNear || hard) {
+                    if (over)
+                        logf(KEROSENE_LOG_INFO,
+                             "transport %d (paradrop): over the drop zone (%.0f m horizontal, alt %.0f m)",
+                             t.index, double(d), double(t.height));
+                    else
+                        logf(KEROSENE_LOG_INFO,
+                             "transport %d (paradrop): drop timeout after %.0f s at %.0f m from the zone, "
+                             "alt %.0f m; dropping anyway",
+                             t.index, t.timer, double(d), double(t.height));
                     ++g_trArrived[t.type];
                     t.phase = TP_JUMP;
                     t.timer = 0.0;
@@ -3498,21 +3611,34 @@ struct AaCrew {
     int gunnerCount = 0;
 };
 AaCrew g_aa[kMaxFactions];
-int g_aaGunners = 0, g_aaDowned = 0;
 double g_aaTimer = 0.0;
 
 struct AaArmCtx {
     std::vector<KeroHandle> peds;
 };
 
-// Rocket launcher first, then the other launcher, then the Heavy set: ped_give_weapon is worker-fiber only.
+// 0.5.3: the old 0x86F4CC1D and 0xFFE8A461 hashes are flagged IS_WEAPON_VALID in the game's weapon table
+// (weapons_default.inc) but the item give never lands in HAS_PED_GOT_WEAPON in this build, so Kerosene's
+// ped_give_weapon reports failure every time. Use launchers known to be giveable to peds (0x1FEF3CBD is what
+// Kerosene's own Heavy set hands out); any hash that still fails is blacklisted by weaponGiveAttempt and skipped
+// here, and once every candidate is blacklisted the gunner goes straight to ped_arm_set Heavy without retrying.
+const uint32_t kAaLaunchers[] = {0x1FEF3CBDu, 0xBC1A27DBu};
+
 void aaArmJob(void* user) {
     AaArmCtx* ctx = static_cast<AaArmCtx*>(user);
     if (!ctx) return;
     for (const KeroHandle& h : ctx->peds) {
         if (!g_live || !g_api || !handleValid(h)) continue;
-        bool ok = hasGiveWeapon() && weaponGiveAttempt(h, 0x86F4CC1D, 20, 1);
-        if (!ok) ok = hasGiveWeapon() && weaponGiveAttempt(h, 0xFFE8A461, 20, 1);
+        bool ok = false;
+        if (hasGiveWeapon()) {
+            for (uint32_t hash : kAaLaunchers) {
+                if (weaponHashBlacklisted(hash)) continue;
+                if (weaponGiveAttempt(h, hash, 20, 1)) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
         if (!ok) g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout
     }
     delete ctx;
@@ -3531,6 +3657,12 @@ void clearAaRoles() {
         if (f.aaRole) f.aaRole = false;
     for (int i = 0; i < kMaxFactions; ++i) g_aa[i] = AaCrew{};
     g_aaGunners = 0;
+}
+
+bool aaAssignedTo(int airIndex) {
+    for (int i = 0; i < kMaxFactions; ++i)
+        if (g_aa[i].airIndex == airIndex && g_aa[i].gunnerCount > 0) return true;
+    return false;
 }
 
 // Release a faction's crew and clear aaRole only on the gunners that still exist (0.5.2).
@@ -3578,25 +3710,20 @@ void updateAntiAir() {
                 air = &a;
                 break;
             }
-        // Revert when there is no target. Count a down only when the old aircraft is actually gone (destroyed or
-        // its pilot died and updateAircraft removed it), never when it simply flew out of the 400 m keep radius.
+        // Revert when there is no target. updateAircraft owns the "air N lost (...)" line and the downed count;
+        // here we only log once that a still-flying aircraft left the keep radius (0.5.3: no duplicate "lost").
         if (!air) {
             if (crew.airIndex >= 0) {
                 bool stillThere = false;
                 for (const AircraftRun& a : g_aircraft)
                     if (a.index == crew.airIndex) stillThere = true;
-                if (stillThere) {
-                    logf(KEROSENE_LOG_INFO, "air %d left the AA range", crew.airIndex);
-                } else {
-                    ++g_aaDowned;
-                    logf(KEROSENE_LOG_INFO, "air %d lost (destroyed)", crew.airIndex);
-                }
+                if (stillThere) logf(KEROSENE_LOG_INFO, "air %d left the AA range", crew.airIndex);
             }
             dropAaCrew(crew);
             continue;
         }
         // Re-read a live pilot from the aircraft: the stored crew handle can go stale. If there is none, the
-        // aircraft is going down: count it as downed and revert this faction (0.5.2).
+        // aircraft is going down: updateAircraft counts it as lost, this faction just lets go of it.
         KeroHandle pilot{};
         {
             KeroVehicleInfoV1 vi{};
@@ -3613,19 +3740,15 @@ void updateAntiAir() {
                 if (g_api->ped_info(g_api->context, air->crew[0], &pi) == KEROSENE_OK && pi.alive) pilot = air->crew[0];
             }
             if (!handleValid(pilot)) {
-                ++g_aaDowned;
-                logf(KEROSENE_LOG_INFO, "air %d lost (no pilot)", air->index);
                 dropAaCrew(crew);
                 continue;
             }
         }
         const int wanted = factionTier() >= 3 ? 3 : 2;
         if (crew.airIndex != air->index || crew.gunnerCount < wanted) {
-            // Keep the old picks so roles can be cleared for anyone the new pick does not retain.
-            KeroHandle old[3] = {crew.gunners[0], crew.gunners[1], crew.gunners[2]};
-            const int oldCount = crew.gunnerCount;
-            crew = AaCrew{};
-            crew.airIndex = air->index;
+            // 0.5.3: compute the new pick first and only touch the crew, post an arm job and log when the set
+            // of gunners actually changes. Previously a faction with fewer eligible fighters than `wanted` re-picked,
+            // re-armed and re-logged every 3 s for as long as the aircraft was in range.
             size_t picked[3] = {size_t(-1), size_t(-1), size_t(-1)};
             float best[3] = {1e9f, 1e9f, 1e9f};
             for (size_t i = 0; i < g_fighters.size(); ++i) {
@@ -3644,33 +3767,55 @@ void updateAntiAir() {
                         break;
                     }
             }
-            AaArmCtx* arm = new AaArmCtx;
-            bool kept[3] = {false, false, false};
-            for (int k = 0; k < wanted; ++k) {
-                if (picked[k] == size_t(-1)) continue;
-                Fighter& f = g_fighters[picked[k]];
-                for (int o = 0; o < oldCount && o < 3; ++o)
-                    if (sameHandle(old[o], f.h)) kept[o] = true;
-                f.aaRole = true;
-                crew.gunners[crew.gunnerCount++] = f.h;
-                arm->peds.push_back(f.h);
-            }
-            // Clear aaRole on every previous gunner that was not re-picked (aircraft switch or a shrink).
-            for (int o = 0; o < oldCount && o < 3; ++o) {
-                if (kept[o]) continue;
-                Fighter* f = fighterForHandle(old[o]);
-                if (f) f->aaRole = false;
-            }
-            if (!arm->peds.empty()) {
-                if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK)
-                    delete arm;
-            } else {
-                delete arm;
+            KeroHandle next[3] = {};
+            int nextCount = 0;
+            for (int k = 0; k < wanted; ++k)
+                if (picked[k] != size_t(-1)) next[nextCount++] = g_fighters[picked[k]].h;
+            bool sameSet = crew.airIndex == air->index && nextCount == crew.gunnerCount;
+            if (sameSet)
+                for (int k = 0; k < nextCount; ++k)
+                    if (!sameHandle(next[k], crew.gunners[k])) sameSet = false;
+            if (!sameSet) {
+                const KeroHandle old[3] = {crew.gunners[0], crew.gunners[1], crew.gunners[2]};
+                const int oldCount = crew.gunnerCount;
                 crew = AaCrew{};
-                continue;
+                crew.airIndex = air->index;
+                AaArmCtx* arm = new AaArmCtx;
+                bool kept[3] = {false, false, false};
+                for (int k = 0; k < nextCount; ++k) {
+                    for (int o = 0; o < oldCount && o < 3; ++o)
+                        if (sameHandle(old[o], next[k])) kept[o] = true;
+                }
+                for (int k = 0; k < nextCount; ++k) {
+                    Fighter* f = fighterForHandle(next[k]);
+                    if (!f) continue;
+                    f->aaRole = true;
+                    crew.gunners[crew.gunnerCount++] = f->h;
+                    bool wasGunner = false;
+                    for (int o = 0; o < oldCount && o < 3; ++o)
+                        if (kept[o] && sameHandle(old[o], f->h)) wasGunner = true;
+                    if (!wasGunner) arm->peds.push_back(f->h);  // only new gunners are armed
+                }
+                // Clear aaRole on every previous gunner that was not re-picked (aircraft switch or a shrink).
+                for (int o = 0; o < oldCount && o < 3; ++o) {
+                    if (kept[o]) continue;
+                    Fighter* f = fighterForHandle(old[o]);
+                    if (f) f->aaRole = false;
+                }
+                if (!arm->peds.empty()) {
+                    if (g_api->post_job(g_api->context, "Ped War: aa arm", aaArmJob, arm) != KEROSENE_OK)
+                        delete arm;
+                } else {
+                    delete arm;
+                }
+                if (crew.gunnerCount > 0)
+                    logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
+                         air->index);
+                else {
+                    crew = AaCrew{};
+                    continue;
+                }
             }
-            logf(KEROSENE_LOG_INFO, "aa: faction %d assigns %d gunners vs air %d", faction, crew.gunnerCount,
-                 air->index);
         }
         // Refresh the fight order every 3 s: the pilot first, the vehicle if the pilot handle is gone.
         const KeroHandle target = handleValid(pilot) ? pilot : air->veh;
@@ -3728,9 +3873,11 @@ void startWar() {
 
     g_zoneCentre = player;
     g_spawnCentre = player;
-    // Ring stays 0.4-0.8 x zone radius; the placement helper now accepts up to 300 m.
-    g_spawnMax = std::max(2.f, float(g_radius) * 0.8f);
-    g_spawnMin = std::max(1.f, std::min(float(g_radius) * 0.4f, g_spawnMax - 2.f));
+    // 0.5.3: tighter ring at large radius. The placement helper scales its sample count with max_radius
+    // (tries = maxR/10 + 8, up to 40), so 0.4-0.8 x 300 m (120-240 m, 32 samples) kept hitting the 0.8 s budget.
+    // Now 0.35-0.5 x radius capped at 150 m: 105-150 m at 300 m radius, 23 samples.
+    g_spawnMax = std::max(2.f, std::min(float(g_radius) * 0.5f, 150.f));
+    g_spawnMin = std::max(1.f, std::min(float(g_radius) * 0.35f, g_spawnMax - 2.f));
     g_styleDirty = false;
     g_fighters.clear();
     {
@@ -3779,6 +3926,11 @@ void startWar() {
     g_recruitLogTimer = -1e9;
     g_recruitBudgetLogged = false;
     g_recruitLimitedLogged = false;
+    g_recruitScanLogged = false;
+    g_recruitSerial = 0;
+    g_catchUpCount = 0;
+    g_catchUpTimer = 0.0;
+    g_warEscalation = g_escalation != 0;  // per-war snapshot for the summary
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
@@ -3951,6 +4103,7 @@ void stopWar(const char* reason) {
     if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty() && g_transports.empty()) {
         // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
         logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 cars, 0 aircraft, 0 blips, 0 sides reset");
+        logf(KEROSENE_LOG_INFO, "cleanup also removed 0 transport vehicle(s)");
         if (reason) note(reason);
         return;
     }
@@ -3991,8 +4144,6 @@ void stopWar(const char* reason) {
     const int maxTier = g_escTierLogged;
     const int upgrades = g_escUpgrades;
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
-    const int recruitsAdopted = g_recruitsAdopted, recruitsReleased = g_recruitsReleased;
-    const int recruitsDied = g_recruitsDied;
     const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
 
     g_warActive = false;
@@ -4002,6 +4153,10 @@ void stopWar(const char* reason) {
     refreshStartLabel();
     clearAaRoles();
     releaseAllRecruits("war stopped");  // adopted peds go back to the game, never despawned
+    // 0.5.3: snapshot the recruit counters after the release above, so recruits released because the war stopped
+    // are counted in the summary (W4 said "released 0" while "recruit released (war stopped)" was logged).
+    const int recruitsAdopted = g_recruitsAdopted, recruitsReleased = g_recruitsReleased;
+    const int recruitsDied = g_recruitsDied;
     invalidateTransportPlaces();         // discard an in-flight places scan from this war
 
     int blips = 0;
@@ -4031,7 +4186,7 @@ void stopWar(const char* reason) {
     cleanupNow(doomed);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds, cars,
          aircraft, blips, sidesReset);
-    if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
+    logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
 
     if (winner >= 0 && !tie)
         logf(KEROSENE_LOG_INFO, "war ended (%s): winner faction %d (%s), duration %.0f s, deaths %d", reason,
@@ -4039,18 +4194,21 @@ void stopWar(const char* reason) {
     else
         logf(KEROSENE_LOG_INFO, "war ended (%s): winner none (no clear leader), duration %.0f s, deaths %d", reason,
              duration, deaths);
+    // 0.5.3: the police pseudo-faction (recruited law peds when no law plan exists) is in the summary too.
     if (firstDeath >= 0.0)
         logf(KEROSENE_LOG_INFO,
-             "summary: first death %.1f s, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d, "
-             "near cover: %s",
+             "summary: first death %.1f s, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, "
+             "police %d alive/%d dead, animals %d, near cover: %s",
              firstDeath, pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
-             deathsPer[kAnimalFaction], coverActive() ? "on" : "off");
+             alivePer[kPoliceFaction], deathsPer[kPoliceFaction], deathsPer[kAnimalFaction],
+             coverActive() ? "on" : "off");
     else
         logf(KEROSENE_LOG_INFO,
-             "summary: no deaths, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, animals %d, "
-             "near cover: %s",
+             "summary: no deaths, pushes %d, waves %d, spawned %d, deaths per faction %d/%d/%d/%d, "
+             "police %d alive/%d dead, animals %d, near cover: %s",
              pushes, wavesSent, spawned, deathsPer[0], deathsPer[1], deathsPer[2], deathsPer[3],
-             deathsPer[kAnimalFaction], coverActive() ? "on" : "off");
+             alivePer[kPoliceFaction], deathsPer[kPoliceFaction], deathsPer[kAnimalFaction],
+             coverActive() ? "on" : "off");
     logf(KEROSENE_LOG_INFO, "results: ped_accuracy %d ok/%d failed, blip_colour %d ok/%d failed, wanted_clear %d",
          g_accuracyOk, g_accuracyFailed, g_blipColourOk, g_blipColourFailed, g_wantedClears);
     logf(KEROSENE_LOG_INFO, "cars sent %d, arrived %d, gave up %d, unloaded %d", carsSent, carsArrived, carsGaveUp,
@@ -4061,7 +4219,9 @@ void stopWar(const char* reason) {
             logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
                  transportName(i), trSent[i], trArrived[i], trUnloaded[i], trGaveUp[i], trFall[i]);
     }
-    if (g_escalation)
+    // 0.5.3: per-war snapshot (g_warEscalation), not the live menu toggle: W5 had escalation on during the war,
+    // was switched off before stopping, and lost its escalation summary line.
+    if (g_warEscalation)
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, weapon gives %d ok/%d failed", maxTier,
              upgrades, weaponOk, weaponFailed);
     // 0.4.1: report every hash that failed a give once per war, and what was blacklisted.
@@ -4317,6 +4477,7 @@ void pushFaction(int faction) {
 void stalematePush() {
     for (int faction = 0; faction < g_planCount; ++faction) pushFaction(faction);
     if (g_animalCount > 0) pushFaction(kAnimalFaction);
+    if (factionAlive(kPoliceFaction) > 0) pushFaction(kPoliceFaction);  // 0.5.3: police pseudo-faction pushes too
     ++g_pushes;
     g_lastPushTime = g_elapsed;
     const double without = g_elapsed - g_lastDeathTime;
@@ -4408,11 +4569,14 @@ void pursuitPass(double dt) {
     g_engagedCount = 0;
     for (PursuitEpisode& e : g_pursueEpisode) e.seen = false;
 
-    // Faction list this war, animals included.
-    int factions[kMaxFactions + 1];
+    // Faction list this war, animals and the standalone police pseudo-faction (recruited law peds when no law
+    // plan exists; 0.5.3) included. Every index used with g_plans/g_anchor below stays guarded by
+    // faction < g_planCount / faction < kMaxFactions, and g_pursuit is sized kSideCount = 6.
+    int factions[kMaxFactions + 2];
     int factionCount = 0;
     for (int i = 0; i < g_planCount; ++i) factions[factionCount++] = i;
     if (g_animalCount > 0) factions[factionCount++] = kAnimalFaction;
+    if (factionAlive(kPoliceFaction) > 0) factions[factionCount++] = kPoliceFaction;
 
     struct PairDist { int faction; int target; float dist; };
     PairDist pairs[kPursuitMemo];
@@ -4710,6 +4874,15 @@ int gangFactionForModel(uint64_t model, const KeroVec3& pos) {
     return match >= 0 ? match : nearest;
 }
 
+// 0.5.3: ambient gang peds in this build often report category AMBIENT/OTHER instead of GANG, so a ped whose
+// model is one of the g_* gang models (any known gang set) is treated as gang by the recruit scan.
+bool isGangModel(uint64_t model) {
+    for (int s = 0; s < kGangSetCount; ++s)
+        for (int m = 0; m < kGangSets[s].count; ++m)
+            if (modelKey(kGangSets[s].models[m]) == model) return true;
+    return false;
+}
+
 bool isOurPed(KeroHandle h) {
     for (const Fighter& f : g_fighters)
         if (!f.despawned && sameHandle(f.h, h)) return true;
@@ -4739,11 +4912,8 @@ void releaseRecruit(Fighter& f, const char* why, bool died) {
         ++g_recruitsDied;
     else
         ++g_recruitsReleased;
-    if (g_elapsed - g_recruitLogTimer >= 2.0) {
-        g_recruitLogTimer = g_elapsed;
-        logf(KEROSENE_LOG_INFO, "recruit %s (%s, %d adopted so far)", died ? "died" : "released", why,
-             g_recruitsAdopted);
-    }
+    // 0.5.3: every release is logged with the recruit's own number (no 2 s throttle, so no skipped numbers).
+    logf(KEROSENE_LOG_INFO, "recruit %d: %s (%s)", f.recruitNo, died ? "died" : "released", why);
 }
 
 // Reap recruits that walked out of the war or (later) died; called from the 1 Hz pass.
@@ -4787,30 +4957,61 @@ void recruitPass() {
         logLine(KEROSENE_LOG_INFO,
                 "recruits: ped_adopt is missing; limited mode (ped_set_side + ped_fight, side restored on stop)");
     }
-    for (int i = 0; i < found && recruitCount() < limit; ++i) {
-        if (!handleValid(near[i]) || isOurPed(near[i])) continue;
+    // 0.5.3: per-scan rejection tally, logged once per war on the first scan that finds any ped.
+    int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangModel = 0, rOther = 0, rAdoptFail = 0,
+        rNoSide = 0, rAdded = 0, firstCategory = -1;
+    for (int i = 0; i < found; ++i) {
+        if (!handleValid(near[i]) || isOurPed(near[i])) {
+            ++rOwn;
+            continue;
+        }
         KeroPedInfoV1 info{};
         info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) continue;
-        if (info.alive != 1) continue;  // dead, dying or despawned: nothing else may be called on it
-        if (info.category != KEROSENE_CATEGORY_GANG && info.category != KEROSENE_CATEGORY_LAW) continue;
-        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
-
+        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) {
+            ++rInfo;
+            continue;
+        }
+        if (firstCategory < 0) firstCategory = int(info.category);
+        if (info.alive != 1) {  // dead, dying or despawned: nothing else may be called on it
+            ++rDead;
+            continue;
+        }
         const bool law = info.category == KEROSENE_CATEGORY_LAW;
+        bool byModel = false;
+        if (!law && info.category != KEROSENE_CATEGORY_GANG) {
+            // Ambient gang peds in this build report AMBIENT/OTHER: fall back to the g_* gang model sets.
+            if (!isGangModel(info.model)) {
+                ++rOther;
+                continue;
+            }
+            byModel = true;
+        }
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) {
+            ++rFlags;
+            continue;
+        }
+        if (recruitCount() >= limit) break;
+
         int faction = -1;
         if (law) {
             faction = lawFactionIndex();
-            if (faction < 0) faction = kPoliceFaction;
+            if (faction < 0) faction = kPoliceFaction;  // standalone police pseudo-faction
         } else {
             faction = gangFactionForModel(info.model, info.pos);
         }
-        if (faction < 0 || !g_sides[faction]) continue;
+        if (faction < 0 || faction >= kSideCount || !g_sides[faction]) {
+            ++rNoSide;
+            continue;
+        }
         const uint32_t side = g_sides[faction];
 
         bool adopted = false;
         if (adoptable) {
             // Never touch a ped we failed to adopt: no ped_set_side, no fight order, no entry in g_fighters.
-            if (g_api->ped_adopt(g_api->context, near[i], KEROSENE_ADOPT_MISSION) != KEROSENE_OK) continue;
+            if (g_api->ped_adopt(g_api->context, near[i], KEROSENE_ADOPT_MISSION) != KEROSENE_OK) {
+                ++rAdoptFail;
+                continue;
+            }
             adopted = true;
             g_api->ped_set_side(g_api->context, near[i], side);
             g_api->ped_combat_style(g_api->context, near[i], combatPreset());
@@ -4819,7 +5020,10 @@ void recruitPass() {
         } else {
             // Limited fallback (no ped_adopt). Skip peds another addon appears to own: a side that is no longer the
             // ped's home group means someone else changed it. PLAYER and BODYGUARD were skipped above.
-            if (info.side && info.home_side && info.side != info.home_side) continue;
+            if (info.side && info.home_side && info.side != info.home_side) {
+                ++rOwn;
+                continue;
+            }
             g_api->ped_set_side(g_api->context, near[i], side);
             const KeroHandle target = nearestEnemyPed(faction, info.pos);
             if (handleValid(target)) g_api->ped_fight(g_api->context, near[i], target);
@@ -4839,8 +5043,15 @@ void recruitPass() {
         f.homeSide = info.home_side;
         f.model = info.model;
         f.lastActivity = g_elapsed;
+        f.recruitNo = ++g_recruitSerial;  // 0.5.3: every adopted ped gets a stable, gap-free number
         if (adopted) configureFighter(f);
         g_fighters.push_back(f);
+        ++rAdded;
+        if (law) ++rLaw;
+        else {
+            ++rGang;
+            if (byModel) ++rGangModel;
+        }
         // Count each unique ped once per war, even if it is released and adopted again (0.5.2).
         bool firstAdopt = true;
         for (const KeroHandle& h : g_recruitAdoptedHandles)
@@ -4853,11 +5064,16 @@ void recruitPass() {
             ++g_recruitsAdopted;
             if (law) ++g_recruitsLaw; else ++g_recruitsGang;
         }
-        if (g_elapsed - g_recruitLogTimer >= 2.0) {
-            g_recruitLogTimer = g_elapsed;
-            logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s)", g_recruitsAdopted,
-                 law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited");
-        }
+        logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s)", f.recruitNo,
+             law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited");
+    }
+    if (!g_recruitScanLogged && found > 0) {
+        g_recruitScanLogged = true;
+        logf(KEROSENE_LOG_INFO,
+             "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, other-category %d, no-side %d, "
+             "adopt-failed %d, added %d (law %d, gang %d, gang by model %d); first category %d",
+             found, rOwn, rInfo, rDead, rFlags, rOther, rNoSide, rAdoptFail, rAdded, rLaw, rGang, rGangModel,
+             firstCategory);
     }
 }
 
@@ -4918,30 +5134,37 @@ void tickWar(double dt) {
     g_telemetryTimer += dt;
     if (g_telemetryTimer >= 5.0) {
         g_telemetryTimer = 0.0;
-        char per[kMaxFactions + 1][32];
-        char perText[160];
+        char per[kSideCount][32];
+        char perText[200];
         perText[0] = 0;
         for (int i = 0; i < g_planCount; ++i) {
             std::snprintf(per[i], sizeof per[i], "f%d %d/%d", i, factionAlive(i), g_deathsByFaction[i]);
             if (i) std::strncat(perText, ", ", sizeof perText - std::strlen(perText) - 1);
             std::strncat(perText, per[i], sizeof perText - std::strlen(perText) - 1);
         }
+        // 0.5.3: the standalone police pseudo-faction (no police plan) is tracked like any other side.
+        std::snprintf(per[kPoliceFaction], sizeof per[kPoliceFaction], "police %d/%d", factionAlive(kPoliceFaction),
+                      g_deathsByFaction[kPoliceFaction]);
+        if (g_planCount) std::strncat(perText, ", ", sizeof perText - std::strlen(perText) - 1);
+        std::strncat(perText, per[kPoliceFaction], sizeof perText - std::strlen(perText) - 1);
+        const int catchUps = g_catchUpCount;
+        g_catchUpCount = 0;
         int activeCars = 0;
         for (const CarRun& c : g_cars)
             if (c.state != CAR_EMPTY) ++activeCars;
         const int wanted = g_api->wanted_get(g_api->context);
-        if (g_escalation)
+        if (g_warEscalation)
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, tier %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, factionTier());
+                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier());
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-                 g_carsSent, wanted, g_pursuingCount, g_engagedCount);
+                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
@@ -4979,6 +5202,12 @@ void tickWar(double dt) {
         g_stalemateTimer = 0.0;
         releaseRecruitsBeyond(1.5f);
         relocatePass();
+        // 0.5.3: follow-mode catch-up every 2 s; only the count goes to telemetry, no log line per pass.
+        g_catchUpTimer += 1.0;
+        if (g_catchUpTimer >= 2.0) {
+            g_catchUpTimer = 0.0;
+            catchUpPass();
+        }
         maybeRefreshTransportPlaces();
         const float hp = totalHp();
         if (g_stalemateHp < 0.f || g_deaths != g_stalemateDeaths) {
@@ -5045,7 +5274,9 @@ void KEROSENE_CALL capText(void*, char* out, uint32_t capacity) {
 void KEROSENE_CALL onStartStop(void*) {
     if (!g_world) return;
     if (g_warActive) {
-        stopWar("War stopped.");
+        // 0.5.3: the start/stop toggle and Clean Now share one stop path, reason text and summary (W5/W6 printed
+        // "War stopped." without the cleanup confirmation).
+        stopWar("War stopped; everything cleaned up.");
         return;
     }
     startWar();
@@ -5082,7 +5313,7 @@ void KEROSENE_CALL onCleanNow(void*) {
     cleanupNow(leftovers);
     logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds, cars,
          aircraft, blips, sides);
-    if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
+    logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
     note("Ped War: cleanup done.");
 }
 
@@ -5501,7 +5732,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.2");
+    std::snprintf(out->version, sizeof out->version, "0.5.3");
     return KEROSENE_OK;
 }
 

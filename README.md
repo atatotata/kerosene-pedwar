@@ -2,7 +2,7 @@
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.5.2**.
+Current version: **0.5.3**.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -203,9 +203,16 @@ Addons > Ped War
   the nearest hostile faction. The engine then prefers points whose line of sight from that anchor is blocked by an
   obstacle within about 4 m, falling back to an open spot; the hint never fails a spawn, so it can be slightly
   slower. Reinforcement waves use the anchors recomputed around the current zone in Follow mode. The addon still
-  sends `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT`. The field and flag are detected at compile time, so an older
+  sends `AVOID_ROAD | AVOID_ROOF | USE_PLACEMENT`. 0.5.3: only the initial deployment asks for cover; wave and
+  relocate spawns do not set `PREFER_COVER` (which collects six candidates and runs placement probes), and the
+  spawn ring is 0.35-0.5 x radius capped at 150 m, so large-radius waves stay inside Kerosene's 0.8 s spawn
+  budget. The field and flag are detected at compile time, so an older
   header builds the same addon with the setting replaced by a `Needs newer Kerosene` info row. With Assault style
   the war start logs one hint that Cover style makes use of the hint; the style is never changed automatically.
+- Follow mode (0.5.3): every 2 s fighters beyond 0.6x the radius that are not engaged, pursuing, in a vehicle,
+  animals or AA gunners get `ped_go_to` at 4 m/s toward the midpoint of their anchor and the player; the number of
+  such catch-up orders is reported as `catch-ups N` in telemetry. Reclaiming a stranded fighter (despawn and
+  respawn) only happens beyond 2.5x the radius and at most 6 per pass.
 - Formation **Gangs vs Police** uses exactly one police faction, always the last index; the other n-1 factions
   are distinct gangs (distinct model sets while enough exist). Police cars reinforce that faction, or a dedicated
   police side if the war has no law faction.
@@ -224,22 +231,37 @@ Addons > Ped War
   at least 12 s apart. When pursuit is on, peds that are currently pursuing are skipped by the push.
 - **Ambient recruits** (0.5.0, core): every 2 s nearby gang and law peds inside the recruit
   radius are adopted with ped_adopt, put on the matching faction side, armed if unarmed and
-  fought like any other member. Law joins the war's police faction; gang models join the gang
-  faction they match, else the nearest one. Recruits count toward the ped budget with one
-  wave always kept in reserve, and are released with ped_release (never despawned) on stop,
-  on death, and when they leave 1.5x the zone; their blip is removed on every release path.
-  A ped is only touched after ped_adopt succeeds; a death counts as died, not also as
-  released, and adoptions are counted once per unique ped per war. Without ped_adopt the
+  fought like any other member. Law joins the war's police plan, or the police pseudo-faction
+  (side 5) when there is none; that pseudo-faction is tracked in telemetry (`police alive/dead`),
+  counted in the end summary, and takes part in pursuit and stalemate pushes. Gang peds join
+  the gang faction their model matches, else the nearest one; a ped whose category is not GANG
+  but whose model is one of the `g_*` gang models is still adopted as gang (0.5.3). The first
+  recruit scan that finds any ped logs the rejection counts once per war (`recruit scan: ...`).
+  Every adopted ped gets a sequence number used in the `recruit N: adopted/released/died` lines.
+  Recruits count toward the ped budget with one wave always kept in reserve, and are released
+  with ped_release (never despawned) on stop, on death, and when they leave 1.5x the zone;
+  their blip is removed on every release path. A ped is only touched after ped_adopt succeeds;
+  a death counts as died, not also as released, and adoptions are counted once per unique ped
+  per war, including those released because the war stopped. Without ped_adopt the
   addon uses ped_set_side + ped_fight and restores the side on stop (even for a dead ped
   whose handle still exists), skipping PLAYER/BODYGUARD peds and peds whose side no longer
   matches their home group. Settings: **Ambient recruits** (0-24, default 12) and
   **Recruit radius** (50-300 m, default the zone radius). Recruits are never anti-air gunners.
 - **Anti-air (gangs)** (0.5.0, escalation toggle, default on): an air-wave aircraft within
-  300 m (kept to 400 m) draws the nearest two gunners (three at tier 3) with rocket launchers,
-  re-targeting the pilot/vehicle every 3 s. Released, dead and erased fighters are dropped
-  from the crew before every re-task, dead gunners are replaced, roles are cleared on a
-  switch, and the pilot is re-read from the aircraft. An aircraft is counted as downed only
-  when it or its pilot is actually destroyed, not when it flies out of range.
+  300 m (kept to 400 m) draws the nearest two gunners (three at tier 3) with a launcher
+  (`0x1FEF3CBD`, the Hauners H-AT Kerosene's Heavy set uses, then `0xBC1A27DB`; the old
+  `0x86F4CC1D`/`0xFFE8A461` hashes are not giveable to peds in this build). Any hash that
+  fails three gives is blacklisted and skipped, and gunners fall back to `ped_arm_set` Heavy
+  without retrying. The crew is re-targeted on the pilot/vehicle every 3 s, and only
+  re-picked, re-armed and logged when the set of gunners actually changes. Gunners are
+  unassigned when the aircraft leaves the 300-400 m window (logged once as
+  `air N left the AA range`) and re-assigned only when it is back inside 300 m. Released, dead
+  and erased fighters are dropped from the crew before every re-task, dead gunners are
+  replaced, roles are cleared on a switch, and the pilot is re-read from the aircraft.
+  `updateAircraft` logs one `air N lost` line per aircraft: `lost (shot down)` when AA gunners
+  were assigned and it was destroyed, `lost (destroyed)` otherwise; low-altitude removals are
+  logged separately. Only destroyed aircraft (or dead pilots) count as downed, not ones that
+  fly out of range.
 - **Pursue enemies** (default off, 0.2.3) fixes wars where a big zone plus cover spawning leaves factions out of
   each other's view. Once a second, per faction, a fighter that is alive, on foot, and either has its nearest
   living enemy beyond **Engage range** or has had no HP drop or nearby death for 8 s counts as idle/far.
@@ -268,9 +290,10 @@ Addons > Ped War
 ## Vehicle waves
 
 Car waves (default **off**) send a small crewed car toward the fighting on their own timer, independent of the
-foot waves. A worker job finds a road node around the reinforced faction's sector direction: the spawn centre
-is the zone centre plus the sector direction times `clamp(radius, 80, 160)` m, with a 0-40 m search around it, so
-nodes land 40-200 m from the player. If the faction's own sector has no free node the search tries the two
+foot waves. A worker job finds a road node 60-150 m from the zone centre toward the reinforced faction's anchor
+(0.5.3): the spawn centre is the zone centre plus the sector direction times `clamp(anchor distance, 75, 105)` m,
+with a 0-45 m road ring around it, and a node outside the 60-150 m band is rejected. If the faction's own sector
+has no free node the search tries the two
 neighbouring sectors, then wider angles, then any direction, and accepts the first valid node. Only one road
 query runs per game tick across all car jobs, so the spawn budget is never exhausted by a burst. Each car uses
 its own placement seed, and chosen nodes are reserved so two cars in a wave stay at least 8 m apart. The crew is
@@ -284,7 +307,11 @@ Each car has a small state machine:
   also head toward the faction anchor, and the car stops and unloads at the anchor rather than the zone centre,
   with `vehicle_drive_to_ex` at 18 m/s, stop range 6 m.
   A 1 s watch reads `vehicle_info`: below 1 m/s for 3 s re-issues the drive normal → rush → avoid, then
-  wanders for 5 s and retries. After 35 s of driving the car gives up wherever it is.
+  wanders for 5 s and retries. A car with no live driver 3 s after spawn (driver died right after spawn)
+  logs the living crew count and unloads them to walk — the World API has no seat/driver-set call. The
+  car gives up when 60 s of driving brought it less than 10 m closer (checked every 20 s): it unloads
+  only within 60 m of the goal, otherwise it drives straight at the goal for one more 30 s window and
+  then unloads. Stage orders stay at least 2 s apart.
 - **Unload** — `vehicle_unload`; 2 s later the surviving crew become ordinary fighters (same side, combat
   style, accuracy, weapon set, retarget and world-ped cap as everyone else).
 - **Empty** — the car stays as cover until the war ends. If the empty cars would exceed **Max cars alive**,
@@ -317,9 +344,11 @@ sends a car, and **Mixed** rotates through the available options.
   shore point. It anchors and unloads when it is within 10 m of the target or has been below 1 m/s for 4 s
   (`boat_anchor`, `vehicle_unload`); the crew then walks to the land point and fights. After 50 s it unloads where
   it is if that spot is within 60 m of land, otherwise it is despawned.
-- **Parachute drop** — available at tier 3 (or with escalation off). A plane flies to the faction anchor; each crew
-  member jumps 0.7 s apart with `ped_parachute`, and `ped_parachute_state` is watched until landing (state 3).
-  Landed crew become fighters; crew that die in the drop are counted as fall deaths.
+- **Parachute drop** — available at tier 3 (or with escalation off). A plane flies to the faction anchor; the drop
+  triggers when the plane is within 80 m horizontally of the goal regardless of altitude, or after 20 s if it is
+  within 250 m of the zone (hard cap 45 s). Each crew member jumps 0.7 s apart with `ped_parachute`, and
+  `ped_parachute_state` is watched until landing (state 3). Landed crew become fighters; crew that die in the
+  drop are counted as fall deaths.
 - **Plane landing** — an airport within 600 m and tier 4 (or escalation off). The plane spawns 700 m out at 150 m
   and gets `KEROSENE_AIR_LAND_RUNWAY` to the airport point. It unloads when speed < 2 m/s and height above ground
   < 3 m. After 60 s it gives up: if the API supports paradrops and it is high enough, the crew jumps instead;
@@ -418,8 +447,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   adds `pedwar: stacked spawn N`. The engine logs its own covered/open placement detail.
 - Player-impact checks, once per war: `player_side_relation` result code per side, and the note that the
   World API has no ped current-target getter (so player-targeting cannot be measured directly).
-- Every 5 s: alive/dead per faction, total spawned, pushes, waves, cars active/sent, the player's wanted
-  level, `pursuing P, engaged E`, and, with escalation on, `tier T`. Each live aircraft logs
+- Every 5 s: alive/dead per faction plus `police alive/dead` (the pseudo-faction of law recruits when the war has
+  no law plan), total spawned, pushes, waves, cars active/sent, the player's wanted
+  level, `pursuing P, engaged E, catch-ups C`, and, with escalation on, `tier T`. Each live aircraft logs
   `pedwar: air N alt a m dist d m pilot ok/dead`.
 - Once per war: why the first wave had no room (`pedwar: wave skipped: alive a/max m, owned o/cap c`). Each
   stalemate push logs `pedwar: stalemate push #n after s s without deaths`.
@@ -430,11 +460,19 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 - Escalation (0.3.0): `pedwar: escalation tier N (weapons X, vehicles Y)` on each tier change, plus
   `pedwar: escalation upgrade: re-arming N fighters for tier T` when existing fighters are upgraded.
 - Aircraft (0.3.0): one line per spawn (`pedwar: air N (<model>, faction f) spawned at d m, alt a m`), a
-  `pedwar: air N: lost (...)` line when one is removed, a rappel line, and the 5 s status line above.
-- War end: winner, end reason, duration, first death time, deaths per faction, pushes, waves,
-  `cars sent/arrived/gave up/unloaded`, `aircraft sent S, lost L, rappelled R`, `near cover: on|off`,
-  `pursuit orders N, fights started M`, and with escalation on `max tier T, upgrades U, weapon gives ok/failed`,
-  plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls.
+  `pedwar: air N lost (...)` line when one is removed (0.5.3: one line per aircraft; `lost (shot down)` when AA
+  gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),
+  a rappel line, and the 5 s status line above. AA crew changes log `aa: faction f assigns k gunners vs air N`
+  only when the set of gunners changes; `air N left the AA range` logs once per loss of target.
+- Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
+  `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
+  rejection tally per war from the first scan that finds any ped.
+- War end: winner, end reason, duration, first death time, deaths per faction, `police A alive/D dead`, pushes,
+  waves, `cars sent/arrived/gave up/unloaded`, `aircraft sent S, lost L, rappelled R`, `near cover: on|off`,
+  `pursuit orders N, fights started M`, and with escalation on when the war started
+  `max tier T, upgrades U, weapon gives ok/failed`,
+  plus `ped_accuracy` ok/failed, `blip_colour` ok/failed and the number of `wanted_clear` calls. The transport
+  cleanup line is logged on every stop path.
 - Pursuit (0.2.3): `pedwar: pursuit: faction f -> faction g (d m)` once per target change and
   `pedwar: pursuit cooldown faction f target g Ns (n failures)` once per cooldown.
 - Every stop path (Stop, end condition, Effects Off, restart, Clean up now, shutdown): the cleanup line with

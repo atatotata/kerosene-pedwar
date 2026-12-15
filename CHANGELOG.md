@@ -5,6 +5,64 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [0.5.3] - 2026-12-15
+
+Field fixes from the 12/15 session (6 wars, no crashes). Local only; not pushed.
+
+### Fixed
+
+- Police pseudo-faction: law peds recruited in a war with no police plan (`kPoliceFaction` 5) are now a
+  first-class side. Telemetry prints `police alive/dead`, the end summary prints `police N alive/M dead`,
+  and `pursuitPass` / `stalematePush` include the police side. Audited every array indexed by a faction
+  from a recruit or the police side (`g_plans`/`g_anchor`/`g_sectorAngle` stay guarded by
+  `faction < g_planCount`/`kMaxFactions`, `g_sides`/`g_pursuit`/`missing` are sized `kSideCount` 6,
+  `configureFighter` now bounds-checks `g_sides[f.faction]`); no out-of-range read remains.
+- Gang recruits: ambient gang peds in this build do not report category GANG, so the category-only test
+  rejected every one (`gang 0` in every war). A ped whose model is in any known gang model set (`g_*`
+  gang models) is now adopted as gang when the category is not LAW. The first scan that finds any ped
+  logs once per war `recruit scan: found N, ours .., dead .., flags .., other-category .., no-side ..,
+  adopt-failed .., added .. (law .., gang .., gang by model ..); first category C`.
+- Recruit numbering: every adopted ped gets a stable sequence number (`recruit N: adopted ...`,
+  `recruit N: released/died (...)`), and releases are no longer throttled, so numbers no longer skip
+  (W3 logged 1, 2, 4).
+- Anti-air launchers: `0x86F4CC1D` (H-AT) and `0xFFE8A461` (Rocket Launcher) are flagged valid in the
+  game's weapon table but the item give never lands in `HAS_PED_GOT_WEAPON` in this build, so
+  `ped_give_weapon` fails every time (433 failures each in one war). AA now tries `0x1FEF3CBD`
+  (Hauners H-AT, the launcher Kerosene's Heavy set hands out) then `0xBC1A27DB` (GLR40), skips any
+  hash the blacklist already holds, and falls back to `ped_arm_set` Heavy without retrying. The T4
+  random-explosive slot uses `0xD1882243` instead of `0xFFE8A461`.
+- Anti-air range and logging: gunners are unassigned when the aircraft is gone from the AA range (no
+  target within 300 m, keep radius 400 m) or has left it; `air N left the AA range` logs once per
+  loss of target. Re-assignment only happens when the picked set of gunners actually changes, so a
+  faction with fewer eligible fighters than `wanted` no longer re-arms and logs every 3 s (382 `aa:`
+  lines while air 3 sat ~1 km away).
+- Aircraft lost lines: `updateAircraft` owns the single `air N lost` line and the downed count; the AA
+  pass no longer logs or counts a second one (duplicate `air 4 lost (destroyed)`). Aircraft destroyed
+  while AA gunners were assigned log `air N lost (shot down)`; low-altitude removals log separately.
+- Stop paths and summary: recruits released by the stop are counted after `releaseAllRecruits`, so
+  `released` includes them (W4 said `released 0`); the escalation summary uses a per-war snapshot
+  (`g_warEscalation`) instead of the live toggle (W5 lost its line after escalation was switched off);
+  the transport cleanup line is always logged; the start/stop toggle and Clean Now share one stop
+  reason (`War stopped; everything cleaned up.`).
+- Cars: road nodes are now 60-150 m from the zone centre toward the faction anchor (search centre
+  105 m, 45 m ring, band checked) instead of 40-200 m. On give-up a car unloads only within 60 m of
+  the goal; otherwise it drives straight at the goal for one more 30 s window and then unloads. A car
+  with no driver 3 s after spawn (driver died right after spawn) logs the living crew count and
+  unloads them to walk (the World API has no seat/driver-set call). Stage orders keep the 2 s gap.
+  Police-pseudo-faction cars target the zone centre (`carGoal`).
+- Follow mode: every 2 s fighters beyond 0.6x the radius (not engaged, pursuing, in a vehicle, animal
+  or AA gunner) get `ped_go_to` at 4 m/s toward the midpoint of their anchor and the player; the count
+  is reported as `catch-ups N` in telemetry instead of a log line per pass. Reclaim (despawn and
+  respawn) only happens beyond 2.5x the radius and at most 6 fighters per pass.
+- Spawn searches: `PREFER_COVER` (flag 32, part of flags 51) makes Kerosene collect six candidates
+  and run placement probes, and the sample count scales with `max_radius`, which made large-radius
+  spawns hit the 0.8 s budget. Waves and relocate spawns no longer set PREFER_COVER, and the spawn
+  ring is 0.35-0.5 x radius capped at 150 m (105-150 m at radius 300). The pinned header offers no
+  fast/ring flags; 51 is PREFER_COVER|USE_PLACEMENT|AVOID_ROOF|AVOID_ROAD.
+- Paradrops: the drop triggers on horizontal distance (<= 80 m) regardless of altitude, with a
+  timeout fallback after 20 s when the plane is within 250 m of the zone (hard cap 45 s), and the log
+  line reports horizontal distance and altitude instead of altitude alone.
+
 ## [0.5.2] - 2026-12-14
 
 Review fixes. Local only; not pushed.
