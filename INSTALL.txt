@@ -1,10 +1,11 @@
-PED WAR 0.5.3  -  install guide
+PED WAR 0.5.4  -  install guide
 ===============================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
-player: small gangs (or gangs vs police), vehicle, boat, parachute, plane and
-train reinforcements, escalation, pursuit and cover spawning, all under
-Addons > Ped War in the Kerosene menu.
+player: small gangs (or gangs vs police), vehicle, boat, parachute and plane
+reinforcements, escalation, pursuit and cover spawning, all under
+Addons > Ped War in the Kerosene menu. Trains are disabled in 0.5.4: the game
+build faults on the train native, so the saved toggle is ignored.
 
 Ped War is MIT-licensed. Source and releases:
 https://github.com/atatotata/kerosene-pedwar
@@ -27,11 +28,11 @@ shows "Needs Kerosene with World API (addon API 1.2)".
 WHICH ZIP
 ---------
 
-PedWar-0.5.3.zip
+PedWar-0.5.4.zip
     Just the addon. Pick this when Kerosene (with the World API) is already
     installed and you only want to update Ped War.
 
-PedWar-0.5.3-with-Kerosene-WorldAPI.zip
+PedWar-0.5.4-with-Kerosene-WorldAPI.zip
     Ped War plus a ready-to-drop Kerosene build: Kerosene.asi and its Kerosene\
     data folder, built from upstream Kerosene 0.12.0-alpha plus the World API
     pull request (MIT). Pick this for a fresh install or when your Kerosene does
@@ -108,9 +109,9 @@ TROUBLESHOOTING
   action log. Ped War writes every event through Kerosene's log with the
   "pedwar:" prefix; filter ViceHook.log for "pedwar:" and attach those lines to
   a bug report.
-- Trains are experimental. The game build can still crash on a spawned train,
-  so the train toggle is off by default and should stay off unless you want to
-  test it.
+- Trains are disabled in 0.5.4. The game build can fault on a spawned train, so
+  the saved toggle is ignored, the menu row reads "Trains (disabled: unsafe)",
+  and no train spawn or speed call is made.
 
 
 LICENCES

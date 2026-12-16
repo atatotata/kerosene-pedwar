@@ -5,7 +5,7 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
-## [Unreleased]
+## [0.5.4] - 2026-12-16
 
 ### Fixed
 

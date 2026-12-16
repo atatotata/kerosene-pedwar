@@ -6045,7 +6045,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.3");
+    std::snprintf(out->version, sizeof out->version, "0.5.4");
     return KEROSENE_OK;
 }
 
