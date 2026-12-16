@@ -12,7 +12,13 @@ Kerosene World API (addon ABI 1.2).
 - Trains are disabled: the saved `Transport/Trains (experimental)` value is ignored, the menu row reads
   "Trains (disabled: unsafe)", and transport picking never chooses a train. The game's train native faults in this
   build, so no train spawn or speed call is made and one `pedwar: trains are disabled (unsafe in this game build)`
-  line is logged per war. The version is unchanged.
+  line is logged per war.
+- Car and air crews that die before they unload no longer leak Kerosene world-ped slots. `convertCarCrew` and
+  `rappelAircraftPassengers` now despawn dead/vanished crew handles instead of marking the vehicle converted and
+  skipping them forever; handed-over passengers are cleared so vehicle cleanup cannot double-despawn a fighter.
+- A `KEROSENE_LIMIT` now reports where the owned slots went: `slotUsageText` appends `unaccounted = cap - listed`
+  so the 33/48 field log no longer hides the gap between Ped War's bookkeeping and Kerosene's real count. Kerosene
+  0.12 writes the matching `world: <addon> ped limit: ...` / `vehicle limit: ...` diagnostic.
 
 ## [0.5.3] - 2026-12-15
 

@@ -1286,8 +1286,10 @@ void commitBatch(std::vector<Fighter>& batch, unsigned epoch) {
     batch.clear();
 }
 
-// 0.5.3 (field evidence A): when a wave is blocked, show where the owned ped slots went.
-void slotUsageText(char* out, size_t cap) {
+// 0.5.3 (field evidence A): when a wave is blocked, show where the owned ped slots went. When Kerosene answered
+// LIMIT, also show the gap between this sum and the cap: a slot Kerosene still owns but Ped War never booked is the
+// leak the field log could not explain (owned 33/48 while Kerosene refused at 48).
+void slotUsageText(char* out, size_t cap, bool limitHit = false) {
     int live = 0, dead = 0, recruits = 0, deadRecruits = 0;
     for (const Fighter& f : g_fighters) {
         if (f.despawned) continue;
@@ -1304,12 +1306,21 @@ void slotUsageText(char* out, size_t cap) {
         std::lock_guard<std::mutex> lock(g_pendingMutex);
         pending = int(g_pending.size());
     }
+    const int owned = ownedPedCount();  // fighters (alive and dead) + spawn jobs already in flight
+    const int cleanup = g_cleanupPending.load();
+    const int car = carCrewPending(), air = airCrewPending(), transport = transportCrewPending();
     std::snprintf(out, cap,
                   "slot usage: owned %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
                   "recruited) + %d pending spawns + %d cleanup in flight + %d car crews + %d air crews + %d "
                   "transport crews",
-                  ownedPedCount(), worldPedLimit(), live, recruits, dead, deadRecruits, pending, g_cleanupPending.load(),
-                  carCrewPending(), airCrewPending(), transportCrewPending());
+                  owned, worldPedLimit(), live, recruits, dead, deadRecruits, pending, cleanup, car, air, transport);
+    if (limitHit) {
+        char extra[64];
+        const int accounted = owned + cleanup + car + air + transport;
+        std::snprintf(extra, sizeof extra, ", unaccounted = %d (cap - listed)", worldPedLimit() - accounted);
+        const size_t used = std::strlen(out);
+        if (used + 1 < cap) std::strncat(out, extra, cap - used - 1);
+    }
 }
 
 void noteSpawnLimit() {
@@ -1319,8 +1330,8 @@ void noteSpawnLimit() {
     const bool first = !g_spawnLimitHit.exchange(true);
     if (!first && g_elapsed - g_slotLogTimer < 30.0) return;
     g_slotLogTimer = g_elapsed;
-    char usage[320];
-    slotUsageText(usage, sizeof usage);
+    char usage[384];
+    slotUsageText(usage, sizeof usage, true);
     if (first)
         logf(KEROSENE_LOG_WARNING,
              "spawn hit Kerosene's world-ped limit %d; wave stopped, will retry next interval; %s", worldPedLimit(),
@@ -1835,8 +1846,8 @@ void carSpawnJob(void* user) {
     if (made < 0 || !handleValid(veh)) {
         if (made == KEROSENE_LIMIT) {
             if (!g_carLimitHit.exchange(true)) {
-                char usage[320];
-                slotUsageText(usage, sizeof usage);
+                char usage[384];
+                slotUsageText(usage, sizeof usage, true);
                 logf(KEROSENE_LOG_WARNING, "car: Kerosene's vehicle or ped limit reached; skipping the wave; %s",
                      usage);
             }
@@ -1949,7 +1960,13 @@ void convertCarCrew(CarRun& c) {
         if (!handleValid(c.crew[i])) continue;
         KeroPedInfoV1 info{};
         info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, c.crew[i], &info) != KEROSENE_OK || !info.alive) continue;
+        if (g_api->ped_info(g_api->context, c.crew[i], &info) != KEROSENE_OK || !info.alive) {
+            // Dead/vanished crew never become fighters. Kerosene still owns their world-ped slots, and
+            // despawnCar skips them once the car is marked converted, so free the slot here and clear the handle.
+            g_api->despawn(g_api->context, c.crew[i]);
+            c.crew[i] = KEROSENE_HANDLE_NONE;
+            continue;
+        }
         Fighter f{};
         f.h = c.crew[i];
         f.faction = c.faction;
@@ -2491,7 +2508,13 @@ void rappelAircraftPassengers(AircraftRun& a) {
         if (!handleValid(a.crew[i])) continue;
         KeroPedInfoV1 info{};
         info.size = sizeof info;
-        if (g_api->ped_info(g_api->context, a.crew[i], &info) != KEROSENE_OK || !info.alive) continue;
+        if (g_api->ped_info(g_api->context, a.crew[i], &info) != KEROSENE_OK || !info.alive) {
+            // Dead/vanished passengers never become fighters; free their Kerosene slot here, because the
+            // converted aircraft now skips crew despawn and would otherwise leak it.
+            g_api->despawn(g_api->context, a.crew[i]);
+            a.crew[i] = KEROSENE_HANDLE_NONE;
+            continue;
+        }
         if (g_api->ped_rappel(g_api->context, a.crew[i]) == KEROSENE_OK) ++g_airRappelled;
         Fighter f{};
         f.h = a.crew[i];
@@ -2505,6 +2528,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         configureFighter(f);
         armOrQueue(f.h, f.type);
         g_fighters.push_back(f);
+        a.crew[i] = KEROSENE_HANDLE_NONE;  // handed over: never despawned as aircraft crew again
         ++g_spawnedTotal;
     }
     a.crewConverted = true;
@@ -2516,9 +2540,10 @@ void despawnAircraft(AircraftRun& a, int* blipsOut, bool lost) {
         a.blip = 0;
         if (blipsOut) ++*blipsOut;
     }
-    if (!a.crewConverted)
-        for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i)
-            if (handleValid(a.crew[i])) g_api->despawn(g_api->context, a.crew[i]);
+    // Passengers handed to g_fighters were cleared in rappelAircraftPassengers. Every handle still here (the
+    // pilot, plus dead or skipped passengers) is Kerosene-owned and must be freed even after conversion.
+    for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i)
+        if (handleValid(a.crew[i])) g_api->despawn(g_api->context, a.crew[i]);
     if (handleValid(a.veh)) g_api->despawn(g_api->context, a.veh);
     if (lost) ++g_airLost;
 }
