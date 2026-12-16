@@ -2795,10 +2795,6 @@ bool hasDropApi() {
            KEROSENE_API_HAS(g_api, ped_parachute_state);
 }
 bool hasPlaneApi() { return hasAircraft() && hasDropApi(); }
-bool hasTrainApi() {
-    return g_api && KEROSENE_API_HAS(g_api, spawn_train_crew) && KEROSENE_API_HAS(g_api, train_speed) &&
-           KEROSENE_API_HAS(g_api, places_near);
-}
 bool hasPlacesApi() { return g_api && KEROSENE_API_HAS(g_api, places_near); }
 
 const char* transportName(int type) {
@@ -2948,12 +2944,11 @@ int pickTransport(int faction, int tier, char* why, size_t whySize) {
     const bool dropOk = g_trDropWaves && hasDropApi() && (tier >= 3 || !g_escalation);
     const bool landOk = g_trPlaneWaves && hasPlaneApi() && g_trPlaces.airportCount > 0 &&
                         (tier >= 4 || !g_escalation);
-    const bool trainOk = g_trTrainWaves && hasTrainApi() && g_trPlaces.stationCount > 0;
     const bool boatOk = g_trBoatWaves && hasBoatsApi();
     if (boatOk) consider(TR_BOAT, g_trPlaces.marinaCount > 0 ? 2 : 0);
     if (dropOk) consider(TR_DROP, 1);
     if (landOk) consider(TR_LAND, 3);
-    if (trainOk) consider(TR_TRAIN, 1);
+    // Trains are never an option: the game's train native is unsafe in this build.
     if (count == 0) return TR_CAR;
     if (g_trMode == 2) {
         const int type = options[g_trRotate++ % count];
@@ -3094,18 +3089,9 @@ void transportSpawnJob(void* user) {
             r.ok = true;
         }
     } else if (ctx->type == TR_TRAIN) {
-        int32_t n = g_api->spawn_train_crew(g_api->context, model, ctx->place, uint32_t(ctx->crew),
-                                            uint32_t(crewCategory(ctx->theme)), 1u, &r.veh, r.peds, kTrCrewCap);
-        if (n < 0 || !handleValid(r.veh)) {
-            r.veh = KeroHandle{};
-            logLine(KEROSENE_LOG_WARNING, "transport train: spawn failed (experimental).");
-        } else {
-            r.crewCount = clampInt(n, 0, kTrCrewCap);
-            r.pos = ctx->place;
-            r.target = ctx->place;
-            r.land = ctx->place;
-            r.ok = true;
-        }
+        // Defensive: transport picking never queues a train, and no train spawn API is called.
+        r.veh = KeroHandle{};
+        logLine(KEROSENE_LOG_WARNING, "transport train: disabled (unsafe in this game build).");
     }
     {
         std::lock_guard<std::mutex> lock(g_trMutex);
@@ -4090,6 +4076,8 @@ void startWar() {
     g_trReserve = 0;
     g_trSerial = 0;
     g_trRotate = 0;
+    g_trTrainWaves = 0;  // the saved value is never honoured in this build
+    logLine(KEROSENE_LOG_WARNING, "pedwar: trains are disabled (unsafe in this game build)");
     for (int i = 0; i < 5; ++i) g_trTypeJobs[i] = 0;
     invalidateTransportPlaces();
     g_escTier = g_escalation ? std::min(g_escMaxTier, g_escStartTier) : -1;
@@ -5470,7 +5458,10 @@ void KEROSENE_CALL onCrewPerCar(void*, int32_t value) { g_crewPerCar = clampInt(
 void KEROSENE_CALL onTrBoats(void*, int32_t value) { g_trBoatWaves = value ? 1 : 0; }
 void KEROSENE_CALL onTrDrops(void*, int32_t value) { g_trDropWaves = value ? 1 : 0; }
 void KEROSENE_CALL onTrPlanes(void*, int32_t value) { g_trPlaneWaves = value ? 1 : 0; }
-void KEROSENE_CALL onTrTrains(void*, int32_t value) { g_trTrainWaves = value ? 1 : 0; }
+void KEROSENE_CALL onTrTrains(void*, int32_t) {
+    // Saved value is ignored: trains are disabled in this game build (unsafe native).
+    g_trTrainWaves = 0;
+}
 void KEROSENE_CALL onTrMode(void*, int32_t value) { g_trMode = clampInt(value, 0, 2); }
 void KEROSENE_CALL onMaxCarsAlive(void*, int32_t value) { g_maxCarsAlive = clampInt(value, 1, 6); }
 void KEROSENE_CALL onPoliceCars(void*, int32_t value) { g_policeCars = value ? 1 : 0; }
@@ -5689,12 +5680,9 @@ void buildMenus() {
                                        g_trPlaneWaves, onTrPlanes, nullptr));
         else
             g_api->add_info(ctx, g_trMenu, "Plane landings", "Airport landings.", transportInfoText, nullptr);
-        if (hasTrainApi())
-            saveItem(g_api->add_toggle(ctx, g_trMenu, "Trains (experimental)",
-                                       "Spawn a train crew at a station within 300 m. Experimental: crash risk.",
-                                       g_trTrainWaves, onTrTrains, nullptr));
-        else
-            g_api->add_info(ctx, g_trMenu, "Trains (experimental)", "Train crews.", transportInfoText, nullptr);
+        g_api->add_info(ctx, g_trMenu, "Trains (disabled: unsafe)",
+                        "Transport/Trains - disabled: the train native is unsafe in this game build",
+                        transportInfoText, nullptr);
         saveItem(g_api->add_list(ctx, g_trMenu, "Choose transport by area",
                                  "Auto: the most terrain-appropriate option half the time. Mixed: rotate the options.",
                                  kTrModeOptions, 3, g_trMode, onTrMode, nullptr));
@@ -5764,7 +5752,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_trBoatWaves = g_trBoatWaves ? 1 : 0;
     g_trDropWaves = g_trDropWaves ? 1 : 0;
     g_trPlaneWaves = g_trPlaneWaves ? 1 : 0;
-    g_trTrainWaves = g_trTrainWaves ? 1 : 0;
+    g_trTrainWaves = 0;  // ignore the saved value: train spawn is unsafe in this game build
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;

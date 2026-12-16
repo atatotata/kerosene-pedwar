@@ -5,6 +5,15 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [Unreleased]
+
+### Fixed
+
+- Trains are disabled: the saved `Transport/Trains (experimental)` value is ignored, the menu row reads
+  "Trains (disabled: unsafe)", and transport picking never chooses a train. The game's train native faults in this
+  build, so no train spawn or speed call is made and one `pedwar: trains are disabled (unsafe in this game build)`
+  line is logged per war. The version is unchanged.
+
 ## [0.5.3] - 2026-12-15
 
 Field fixes from the 12/15 session (6 wars, no crashes).
