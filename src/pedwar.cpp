@@ -826,6 +826,13 @@ bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip, const
     std::lock_guard<std::mutex> lock(g_weaponMutex);
     if (rc == KEROSENE_OK) {
         ++g_weaponOk;
+        // A success breaks the failure streak: only consecutive failures blacklist a hash. The learned record and
+        // its blacklisted flag stay for the session; clearing failures here starts any later streak from zero.
+        for (int i = 0; i < g_weaponFailUsed; ++i)
+            if (g_weaponFails[i].hash == hash) {
+                g_weaponFails[i].failures = 0;
+                break;
+            }
         return true;
     }
     ++g_weaponFailed;
@@ -1368,18 +1375,20 @@ void slotUsageText(char* out, size_t cap, bool limitHit = false) {
         std::lock_guard<std::mutex> lock(g_pendingMutex);
         pending = int(g_pending.size());
     }
-    const int owned = ownedPedCount();  // fighters (alive and dead) + spawn jobs already in flight
+    const int owned = ownedPedCount();  // fighters (alive and dead) + pending spawn jobs
     const int cleanup = g_cleanupPending.load();
     const int car = carCrewPending(), air = airCrewPending(), transport = transportCrewPending();
+    const int accounted = owned + cleanup + car + air + transport;
     std::snprintf(out, cap,
-                  "slot usage: owned %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
+                  "slot usage: accounted %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
                   "recruited) + %d pending spawns + %d cleanup in flight + %d car crews + %d air crews + %d "
                   "transport crews",
-                  owned, worldPedLimit(), live, recruits, dead, deadRecruits, pending, cleanup, car, air, transport);
+                  accounted, worldPedLimit(), live, recruits, dead, deadRecruits, pending, cleanup, car, air,
+                  transport);
     if (limitHit) {
         char extra[64];
-        const int accounted = owned + cleanup + car + air + transport;
-        std::snprintf(extra, sizeof extra, ", unaccounted = %d (cap - listed)", worldPedLimit() - accounted);
+        const int unaccounted = worldPedLimit() - accounted;
+        std::snprintf(extra, sizeof extra, ", unaccounted %d", unaccounted);
         const size_t used = std::strlen(out);
         if (used + 1 < cap) std::strncat(out, extra, cap - used - 1);
     }
@@ -4562,27 +4571,27 @@ void pollFighters() {
         info.size = sizeof info;
         const int32_t rc = g_api->ped_info(g_api->context, f.h, &info);
         if (rc == KEROSENE_BAD_HANDLE) {
-            // 0.5.3 fix (0.5.3 field evidence A): Kerosene's ped_info returns BAD_HANDLE for a DEAD ped, not just
-            // for one that vanished. The ped is still in Kerosene's world.peds list and only api_despawn frees
-            // that slot, so a dead fighter must NOT be marked despawned here: it keeps its handle and
-            // despawnCorpses() (cleanup job) or stopWar's cleanup despawns it. Marking it despawned leaked the
-            // slot forever (48 world peds with ~21 alive, waves and cars blocked, Endless deadlock).
+            // Kerosene 0.12 @ 630b9e2: api_ped_info returns BAD_HANDLE only when entity::exists(p) is false or the
+            // handle is not a ped. A dead-but-existing ped still returns KEROSENE_OK with info.alive == 0 (its
+            // identity is kept), and pruneWorldPeds() drops vanished handles before the next cap check. So the
+            // handle is already gone/untracked: do not hand it to despawnCorpses(), which could despawn a reused
+            // handle. Release recruits through their normal path, then free our bookkeeping slot now.
             if (f.alive) {
                 if (f.recruit && !f.despawned) {
-                    // Keep the handle: releaseRecruit calls ped_release, which drops the dead ped from Kerosene's
-                    // adopted list (skipping it leaked adopted slots too). A dead adopted ped is not despawned.
+                    // Keep the handle: releaseRecruit calls ped_release, which drops the adopted ped from
+                    // Kerosene's adopted list (skipping it leaked adopted slots too). A gone adopted ped is not
+                    // despawned; releaseRecruit skips ped_release when the handle no longer exists.
                     releaseRecruit(f, "lost", true);
                 }
                 f.alive = false;
                 f.hp = 0.f;
                 f.deadSince = g_elapsed;
-                if (f.recruit) f.despawned = true;  // released back to the game; not one of our world.peds
+                f.despawned = true;  // Kerosene prunes the gone handle; no later despawn of a possibly reused handle
                 recordDeath(f.faction);
                 markCombatActivityNear(f.pos);
                 removeBlip(f);
                 freeSpawnSlot(f);
             }
-            // Already dead (waiting for the corpse job): leave it alone, despawnCorpses/cleanup still owns it.
             continue;
         }
         if (rc != KEROSENE_OK) continue;
