@@ -31,6 +31,16 @@ Kerosene World API (addon ABI 1.2).
 - Learned weapon blacklist: three failures now blacklist a hash for the whole addon session, not just the
   current war; reload is the only reset. Warnings and the stop summary name the table and slot of origin,
   and a once-per-session summary lists the retired bad hashes and any new ones learned while playing.
+- Ambient gang recruits: `ped_info.category` is derived from Kerosene's `peds.txt` model labels and never
+  reported GANG for the REL_GANG* ambient peds seen in the field, so all of them were rejected and gang-only
+  wars ended with `gang 0`. The recruit scan now classifies gangs by relationship-group hash (the game's
+  `REL_GANG*` family, plus the GTA V `GANG_*` / `AMBIENT_GANG_*` names) and keeps the `g_*` model fallback.
+  Gang peds map to the war faction of matching gang flavour, then a model match, then the nearest or weakest
+  gang-side faction; `Use locals` factions are gang sides too.
+- Law recruits: a war with no law plan no longer puts police peds into the police-car pseudo-faction 5.
+  Gang-only formations reject law peds; Gangs vs Police still sends them to the real police faction. The
+  once-per-war scan summary now counts law-no-faction, gang-no-faction, gang-by-group and gang-by-model
+  rejections and logs the first group hash seen.
 
 ## [0.5.3] - 2026-12-15
 

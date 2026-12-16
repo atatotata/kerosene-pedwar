@@ -27,6 +27,24 @@ constexpr int kCoverCarCap = 4;             // empty cars kept as cover, counted
 constexpr int kVehicleHardCap = 12;         // cars + aircraft + transports + jobs: KEROSENE_MAX_WORLD_VEHICLES
 constexpr int kMaxWeaponHashes = 16;        // per-hash give-failure memo, kept for the whole addon session
 
+// joaat (the game's 32-bit name hash), used for relationship groups, blip styles and colours.
+// constexpr so the group table below is built from the game's data/relationships.meta names at compile time.
+constexpr uint32_t joaat(const char* text) {
+    uint32_t h = 0;
+    if (!text) return 0;
+    for (const char* p = text; *p; ++p) {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        h += uint8_t(c);
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+
 // ---- settings (saved by Kerosene) ---------------------------------------------------------------
 int g_intensity = 1;       // 0 Skirmish 4v4, 1 Brawl 8v8, 2 Warzone 12v12
 int g_radius = 120;        // zone radius, metres
@@ -754,23 +772,6 @@ uint64_t modelKey(const char* name) {
     h2 = fmix64(h2);
     h1 += h2;
     return h1;
-}
-
-// joaat (the game's 32-bit name hash), used for blip styles and colours.
-uint32_t joaat(const char* text) {
-    uint32_t h = 0;
-    if (!text) return 0;
-    for (const char* p = text; *p; ++p) {
-        char c = *p;
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        h += uint8_t(c);
-        h += h << 10;
-        h ^= h >> 6;
-    }
-    h += h << 3;
-    h ^= h >> 11;
-    h += h << 15;
-    return h;
 }
 
 bool hasWorld(const KeroseneApiV1* api) {
@@ -5061,28 +5062,104 @@ int lawFactionIndex() {
     return -1;
 }
 
-int gangFactionForModel(uint64_t model, const KeroVec3& pos) {
-    int match = -1, nearest = -1;
+// 0.5.4: Kerosene's ped_info.category comes from peds.txt's model labels, not the game's relationship groups,
+// and ambient gang peds in this build rarely carry a "Gangs" model label. The game's data/relationships.meta
+// has named REL_GANG* groups (Kerosene's own relationship research confirms group hashes are joaat names),
+// so the group hash on ped_info is the reliable gang signal. flavour is the matching kGangSets index, or -1
+// for a named gang with no matching Ped War set. GTA V's GANG_* / AMBIENT_GANG_* names are kept as well: the
+// game still uses GTA V group hashes for PLAYER and COP.
+struct GangGroup {
+    uint32_t hash;
+    int flavour;
+};
+constexpr GangGroup kGangGroups[] = {
+    {joaat("REL_GANG"), -1},
+    {joaat("REL_GANG_KOLT_AND_ASSOCIATES"), 7},
+    {joaat("REL_GANG_FAP"), -1},
+    {joaat("REL_GANG_KINGFISHERS"), 0},
+    {joaat("REL_GANG_M7"), 2},
+    {joaat("REL_GANG_CASHCITY"), 6},
+    {joaat("REL_GANG_LA_POLILLA_NEGRA"), 3},
+    {joaat("REL_GANG_GUARDIA"), 4},
+    {joaat("REL_GANG_GRAVELLIS"), -1},
+    {joaat("REL_GANG_RUSSIANMAFIA"), -1},
+    {joaat("REL_GANG_PTT"), -1},
+    {joaat("REL_GANG_FINAL_CHAPTER"), 8},
+    {joaat("REL_GANG_3AM_CLUB"), -1},
+    {joaat("REL_GANG_SAN_4_SAN"), 1},
+    {joaat("REL_PILL_GANG"), -1},
+    {joaat("REL_BILL_MAFIA"), -1},
+    {joaat("GANG_1"), -1}, {joaat("GANG_2"), -1}, {joaat("GANG_3"), -1}, {joaat("GANG_4"), -1},
+    {joaat("GANG_5"), -1}, {joaat("GANG_6"), -1}, {joaat("GANG_7"), -1}, {joaat("GANG_8"), -1},
+    {joaat("GANG_9"), -1}, {joaat("GANG_10"), -1},
+    {joaat("AMBIENT_GANG_LOST"), -1}, {joaat("AMBIENT_GANG_MEXICAN"), -1},
+    {joaat("AMBIENT_GANG_FAMILY"), -1}, {joaat("AMBIENT_GANG_BALLAS"), -1},
+    {joaat("AMBIENT_GANG_CULT"), -1}, {joaat("AMBIENT_GANG_SALVA"), -1},
+    {joaat("AMBIENT_GANG_WECHANG"), -1}, {joaat("AMBIENT_GANG_EMPIRE"), -1},
+    {joaat("AMBIENT_GANG_HILLBILLY"), -1}, {joaat("AMBIENT_GANG_MARABABU"), -1},
+};
+constexpr uint32_t kCopGroup = joaat("COP");
+constexpr int kGangGroupUnknown = -2;
+constexpr int kGangGroupGeneric = -1;
+
+int gangGroupFlavour(uint32_t group) {
+    if (!group) return kGangGroupUnknown;
+    for (const GangGroup& g : kGangGroups)
+        if (g.hash == group) return g.flavour;
+    return kGangGroupUnknown;
+}
+
+// A ped's current side may already have been changed by another addon; the default side is the model's home
+// group, so either one identifying a gang (or COP) is enough to classify it.
+int gangFlavourOf(const KeroPedInfoV1& info) {
+    const int side = gangGroupFlavour(info.side);
+    const int home = gangGroupFlavour(info.home_side);
+    if (side >= 0) return side;
+    if (home >= 0) return home;
+    return side != kGangGroupUnknown ? side : home;
+}
+
+bool isLawGroup(const KeroPedInfoV1& info) {
+    return info.side == kCopGroup || info.home_side == kCopGroup;
+}
+
+// FT_LOCAL factions are gang sides too: "Use locals" converts every gang plan to FT_LOCAL, and the old
+// FT_GANG-only scan then had nowhere to put a recruited gang ped. Never branch to kPoliceFaction here.
+bool isGangFaction(int i) {
+    return i >= 0 && i < g_planCount && (g_plans[i].type == FT_GANG || g_plans[i].type == FT_LOCAL);
+}
+
+int gangFactionFor(const KeroPedInfoV1& info, int flavour) {
+    int match = -1, byModel = -1, nearest = -1, fewest = -1;
     float best = 1e9f;
+    int least = 1 << 29;
     for (int i = 0; i < g_planCount; ++i) {
-        if (g_plans[i].type != FT_GANG) continue;
-        if (match < 0)
+        if (!isGangFaction(i)) continue;
+        if (flavour >= 0 && std::strcmp(g_plans[i].label, kGangSets[flavour].label) == 0) match = i;
+        if (byModel < 0)
             for (int m = 0; m < g_plans[i].modelCount; ++m)
-                if (modelKey(g_plans[i].models[m]) == model) {
-                    match = i;
+                if (modelKey(g_plans[i].models[m]) == info.model) {
+                    byModel = i;
                     break;
                 }
-        const float d = dist3(pos, g_anchor[i]);
+        const float d = dist3(info.pos, g_anchor[i]);
         if (d < best) {
             best = d;
             nearest = i;
         }
+        const int alive = factionAlive(i);
+        if (alive < least) {
+            least = alive;
+            fewest = i;
+        }
     }
-    return match >= 0 ? match : nearest;
+    if (match >= 0) return match;
+    if (byModel >= 0) return byModel;
+    return nearest >= 0 ? nearest : fewest;
 }
 
-// 0.5.3: ambient gang peds in this build often report category AMBIENT/OTHER instead of GANG, so a ped whose
-// model is one of the g_* gang models (any known gang set) is treated as gang by the recruit scan.
+// 0.5.3: the g_* gang-model fallback is kept for ped models the group table does not name (mission peds in
+// gang kits may not carry a gang relationship group). The group table above is the primary classifier.
 bool isGangModel(uint64_t model) {
     for (int s = 0; s < kGangSetCount; ++s)
         for (int m = 0; m < kGangSets[s].count; ++m)
@@ -5165,8 +5242,11 @@ void recruitPass() {
                 "recruits: ped_adopt is missing; limited mode (ped_set_side + ped_fight, side restored on stop)");
     }
     // 0.5.3: per-scan rejection tally, logged once per war on the first scan that finds any ped.
-    int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangModel = 0, rOther = 0, rAdoptFail = 0,
-        rNoSide = 0, rAdded = 0, firstCategory = -1;
+    // 0.5.4: law/gang side rejections and the group-vs-model classifier are now separate reasons.
+    int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangGroup = 0, rGangModel = 0,
+        rOther = 0, rAdoptFail = 0, rNoSide = 0, rLawNoSide = 0, rGangNoSide = 0, rAdded = 0,
+        firstCategory = -1;
+    uint32_t firstSide = 0;
     for (int i = 0; i < found; ++i) {
         if (!handleValid(near[i]) || isOurPed(near[i])) {
             ++rOwn;
@@ -5178,20 +5258,23 @@ void recruitPass() {
             ++rInfo;
             continue;
         }
-        if (firstCategory < 0) firstCategory = int(info.category);
+        if (firstCategory < 0) {
+            firstCategory = int(info.category);
+            firstSide = info.side;
+        }
         if (info.alive != 1) {  // dead, dying or despawned: nothing else may be called on it
             ++rDead;
             continue;
         }
-        const bool law = info.category == KEROSENE_CATEGORY_LAW;
-        bool byModel = false;
-        if (!law && info.category != KEROSENE_CATEGORY_GANG) {
-            // Ambient gang peds in this build report AMBIENT/OTHER: fall back to the g_* gang model sets.
-            if (!isGangModel(info.model)) {
-                ++rOther;
-                continue;
-            }
-            byModel = true;
+        // LAW wins over GANG: a law ped wearing a gang kit is still police. The group is read as well as the
+        // model label, because Kerosene's category is derived from peds.txt and does not know REL_GANG*.
+        const bool law = info.category == KEROSENE_CATEGORY_LAW || isLawGroup(info);
+        const int flavour = law ? kGangGroupUnknown : gangFlavourOf(info);
+        const bool byGroup = flavour != kGangGroupUnknown;
+        const bool byModel = !law && !byGroup && info.category != KEROSENE_CATEGORY_GANG && isGangModel(info.model);
+        if (!law && info.category != KEROSENE_CATEGORY_GANG && !byGroup && !byModel) {
+            ++rOther;
+            continue;
         }
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) {
             ++rFlags;
@@ -5201,10 +5284,19 @@ void recruitPass() {
 
         int faction = -1;
         if (law) {
+            // Only a real law faction may take law recruits. kPoliceFaction is the 0.5.3 police-car side;
+            // recruiting into it was how gang-only wars ended up with a fifth "police" faction.
             faction = lawFactionIndex();
-            if (faction < 0) faction = kPoliceFaction;  // standalone police pseudo-faction
+            if (faction < 0) {
+                ++rLawNoSide;
+                continue;
+            }
         } else {
-            faction = gangFactionForModel(info.model, info.pos);
+            faction = gangFactionFor(info, flavour);
+            if (faction < 0) {
+                ++rGangNoSide;
+                continue;
+            }
         }
         if (faction < 0 || faction >= kSideCount || !g_sides[faction]) {
             ++rNoSide;
@@ -5254,9 +5346,11 @@ void recruitPass() {
         if (adopted) configureFighter(f);
         g_fighters.push_back(f);
         ++rAdded;
-        if (law) ++rLaw;
-        else {
+        if (law) {
+            ++rLaw;
+        } else {
             ++rGang;
+            if (byGroup) ++rGangGroup;
             if (byModel) ++rGangModel;
         }
         // Count each unique ped once per war, even if it is released and adopted again (0.5.2).
@@ -5271,16 +5365,17 @@ void recruitPass() {
             ++g_recruitsAdopted;
             if (law) ++g_recruitsLaw; else ++g_recruitsGang;
         }
-        logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s)", f.recruitNo,
-             law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited");
+        logf(KEROSENE_LOG_INFO, "recruit %d: adopted %s ped for faction %d (%s, group %08X)", f.recruitNo,
+             law ? "law" : "gang", faction, adopted ? "ped_adopt" : "limited", info.side);
     }
     if (!g_recruitScanLogged && found > 0) {
         g_recruitScanLogged = true;
         logf(KEROSENE_LOG_INFO,
              "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, other-category %d, no-side %d, "
-             "adopt-failed %d, added %d (law %d, gang %d, gang by model %d); first category %d",
-             found, rOwn, rInfo, rDead, rFlags, rOther, rNoSide, rAdoptFail, rAdded, rLaw, rGang, rGangModel,
-             firstCategory);
+             "law-no-faction %d, gang-no-faction %d, adopt-failed %d, added %d (law %d, gang %d, "
+             "gang by group %d, gang by model %d); first category %d, first side %08X",
+             found, rOwn, rInfo, rDead, rFlags, rOther, rNoSide, rLawNoSide, rGangNoSide, rAdoptFail, rAdded,
+             rLaw, rGang, rGangGroup, rGangModel, firstCategory, firstSide);
     }
 }
 
