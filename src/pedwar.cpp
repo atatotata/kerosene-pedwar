@@ -25,7 +25,7 @@ constexpr float kPi = 3.14159265358979f;
 constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
 constexpr int kCoverCarCap = 4;             // empty cars kept as cover, counted apart from Max cars alive
 constexpr int kVehicleHardCap = 12;         // cars + aircraft + transports + jobs: KEROSENE_MAX_WORLD_VEHICLES
-constexpr int kMaxWeaponHashes = 16;        // per-hash give-failure memo, one war
+constexpr int kMaxWeaponHashes = 16;        // per-hash give-failure memo, kept for the whole addon session
 
 // ---- settings (saved by Kerosene) ---------------------------------------------------------------
 int g_intensity = 1;       // 0 Skirmish 4v4, 1 Brawl 8v8, 2 Warzone 12v12
@@ -429,14 +429,20 @@ double g_airTimer = 0.0;
 
 // ---- escalation state (0.3.0) -------------------------------------------------------------------
 // 32-bit joaat weapon hashes, one primary list per tier (T4 is the explosive list) plus a T0 sidearm pool.
+// 0.5.4: the 12/16 field run blacklisted eight of these after three gives each. Kerosene's give task
+// finished (status 5) but HAS_PED_GOT_WEAPON stayed false, so ped_give_weapon returned KEROSENE_ERROR.
+// The replacements are from Kerosene's own in-game-checked Loadout presets (src/weapons.cpp):
+// 9B877501 Vom Feuer VF5 (SMG), 2E40179C Girardi AZ1200 (shotgun), 5DD5E66D Kozlov KZ-59,
+// D1882243 AdB M350 (MG), F6F083A9 Fairview FF-50 and ACBF3E81 Hillinger M306 (marksman).
 const uint32_t kTierWeapons[5][5] = {
     {0x7F0243FEu, 0x5875B5DCu, 0xED6E6008u, 0xB6617F6Eu, 0u},
-    {0x23046C43u, 0xD61F5F2Du, 0x886950ECu, 0x47DA1DB2u, 0u},
+    {0x9B877501u, 0x9B877501u, 0x2E40179Cu, 0x2E40179Cu, 0u},
     {0xA13BCF8Eu, 0x298D4E30u, 0x88996B66u, 0xD25BA34Bu, 0u},
-    {0xA8E92E55u, 0xA1A410AFu, 0x534C170Au, 0x9A4E3D8Bu, 0xD1882243u},
+    {0x5DD5E66Du, 0xD1882243u, 0xF6F083A9u, 0xACBF3E81u, 0xD1882243u},
     {0xD1882243u, 0x1FEF3CBDu, 0xBC1A27DBu, 0xC24E18BFu, 0x517AB3F0u},
 };
 const int kTierWeaponCount[5] = {4, 4, 4, 5, 5};
+const char* const kTierNames[5] = {"T0", "T1", "T2", "T3", "T4"};
 
 std::atomic<int> g_escTier{-1};       // current weapons/vehicles tier, -1 before the first tick
 int g_escTierLogged = -1;             // last tier written to the log
@@ -444,7 +450,8 @@ std::atomic<int> g_weaponOk{0}, g_weaponFailed{0};
 int g_escUpgrades = 0;                // living fighters re-armed by an upgrade this war
 bool g_rhinoSent = false;             // police rhino: at most one per war, T4 only
 
-// 0.4.1: per-hash give-failure memo. A hash that fails three times is blacklisted for the rest of the war.
+// 0.4.1: per-hash give-failure memo. A hash that fails three times is blacklisted. Since 0.5.4 the memo is
+// session-wide (war start no longer clears it); addonInit clears it on a reload.
 void logf(int level, const char* fmt, ...);  // defined below; worker jobs log weapon failures too
 void logLine(int level, const char* text);
 
@@ -453,11 +460,56 @@ struct WeaponHashFail {
     int failures = 0;
     bool blacklisted = false;
     bool reported = false;
+    const char* table = "";  // where the hash was picked (T0..T4, AA)
+    int slot = -1;           // index in that table
 };
 WeaponHashFail g_weaponFails[kMaxWeaponHashes];
 int g_weaponFailUsed = 0;
 int g_weaponBlacklisted = 0;
 std::mutex g_weaponMutex;
+bool g_sessionWeaponSummaryLogged = false;
+bool g_sessionLearnedSummaryLogged = false;
+
+// Hashes already proven not to give in this build (12/15-16 field logs). The eight tier hashes have been
+// replaced above; the two AA hashes were retired in 0.5.3. Listed here for the once-per-session summary.
+struct KnownBadWeapon {
+    uint32_t hash;
+    const char* table;
+    int slot;
+    const char* name;
+};
+const KnownBadWeapon kKnownBadWeapons[] = {
+    {0x23046C43u, "T1", 0, "Compact Military SMG"}, {0xD61F5F2Du, "T1", 1, "Tactical SMG"},
+    {0x886950ECu, "T1", 2, "Auto Shotgun"},        {0x47DA1DB2u, "T1", 3, "Semi-Auto Shotgun"},
+    {0xA8E92E55u, "T3", 0, "Assault Machine Gun"}, {0xA1A410AFu, "T3", 1, "M350 LMG"},
+    {0x534C170Au, "T3", 2, "Advanced Sniper Rifle"}, {0x9A4E3D8Bu, "T3", 3, "FF-50 Sniper"},
+    {0x86F4CC1Du, "AA", 0, "H-AT Launcher (retired in 0.5.3)"},
+    {0xFFE8A461u, "AA", 1, "Rocket Launcher (retired in 0.5.3)"},
+};
+constexpr int kKnownBadCount = int(sizeof(kKnownBadWeapons) / sizeof(kKnownBadWeapons[0]));
+
+bool isKnownBadWeapon(uint32_t hash) {
+    for (const KnownBadWeapon& w : kKnownBadWeapons)
+        if (w.hash == hash) return true;
+    return false;
+}
+
+// One summary line per addon reload, naming each retired hash and where Ped War used to pick it.
+void logSessionWeaponSummary() {
+    if (g_sessionWeaponSummaryLogged) return;
+    g_sessionWeaponSummaryLogged = true;
+    char msg[1024];
+    size_t n = size_t(snprintf(msg, sizeof(msg), "weapon hash session summary: %d known-bad hash(es) retired:",
+                               kKnownBadCount));
+    for (int i = 0; i < kKnownBadCount && n < sizeof(msg) - 1; ++i) {
+        const KnownBadWeapon& w = kKnownBadWeapons[i];
+        n += size_t(snprintf(msg + n, sizeof(msg) - n, " %08X (%s slot %d, %s);", unsigned(w.hash), w.table,
+                             w.slot, w.name));
+    }
+    if (n < sizeof(msg) - 1)
+        snprintf(msg + n, sizeof(msg) - n, " new failures are learned and kept across wars until addon reload");
+    logLine(KEROSENE_LOG_INFO, msg);
+}
 
 struct ArmItem {
     KeroHandle h{};
@@ -763,37 +815,39 @@ int weaponTierFor(int type, int tier) {
 }
 
 // Worker fiber: a T0 sidearm plus the tier primary (T4: one in four gets an explosive, the rest a T3 heavy).
-// 0.4.1: gives are counted per hash; three failures blacklist that hash for the war and the ped falls back to
-// ped_arm_set for the tier. Kerosene's async give reports 3 while the item give is still running and 5 when it
-// is done, so neither counts as a hash failure.
-// 0.5.2: name those two codes; they come from Kerosene's asynchronous ped_give_weapon status, not from this addon.
-constexpr int32_t kGiveStillRunning = 3;
-constexpr int32_t kGiveDone = 5;
-bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip) {
+// 0.4.1: gives are counted per hash; three failures blacklist that hash and the ped falls back to ped_arm_set.
+// 0.5.4: only KEROSENE_OK is a success. The old 3/5 "still running"/"done" constants were Kerosene's internal
+// give-item task states (ViceHook.log "give item HASH: frame 0/1 status 3/5"), not ped_give_weapon returns:
+// the vendored API returns KEROSENE_OK only once HAS_PED_GOT_WEAPON is true, otherwise KEROSENE_ERROR.
+bool weaponGiveAttempt(KeroHandle ped, uint32_t hash, int ammo, int equip, const char* table = "?", int slot = -1) {
     if (!hasGiveWeapon()) return false;
     const int32_t rc = g_api->ped_give_weapon(g_api->context, ped, hash, ammo, equip);
     std::lock_guard<std::mutex> lock(g_weaponMutex);
-    if (rc == KEROSENE_OK || rc == kGiveStillRunning || rc == kGiveDone) {
+    if (rc == KEROSENE_OK) {
         ++g_weaponOk;
         return true;
     }
     ++g_weaponFailed;
-    WeaponHashFail* slot = nullptr;
+    WeaponHashFail* slotRec = nullptr;
     for (int i = 0; i < g_weaponFailUsed; ++i)
-        if (g_weaponFails[i].hash == hash) slot = &g_weaponFails[i];
-    if (!slot && g_weaponFailUsed < kMaxWeaponHashes) {
-        slot = &g_weaponFails[g_weaponFailUsed++];
-        slot->hash = hash;
+        if (g_weaponFails[i].hash == hash) slotRec = &g_weaponFails[i];
+    if (!slotRec && g_weaponFailUsed < kMaxWeaponHashes) {
+        slotRec = &g_weaponFails[g_weaponFailUsed++];
+        slotRec->hash = hash;
+        slotRec->table = table;
+        slotRec->slot = slot;
     }
-    if (slot) {
-        ++slot->failures;
-        if (slot->failures >= 3 && !slot->blacklisted) {
-            slot->blacklisted = true;
+    if (slotRec) {
+        ++slotRec->failures;
+        if (slotRec->failures >= 3 && !slotRec->blacklisted) {
+            slotRec->blacklisted = true;
             ++g_weaponBlacklisted;
-            if (!slot->reported) {
-                slot->reported = true;
-                logf(KEROSENE_LOG_WARNING, "weapon hash %08X: blacklisted after %d failed gives; using ped_arm_set",
-                     unsigned(hash), slot->failures);
+            if (!slotRec->reported) {
+                slotRec->reported = true;
+                logf(KEROSENE_LOG_WARNING,
+                     "weapon hash %08X (%s slot %d): blacklisted after %d failed gives; using ped_arm_set; kept "
+                     "for this session",
+                     unsigned(hash), slotRec->table, slotRec->slot, slotRec->failures);
             }
         }
     }
@@ -807,28 +861,35 @@ bool weaponHashBlacklisted(uint32_t hash) {
     return false;
 }
 
-// First usable hash of a list, or 0 when every one is blacklisted.
-uint32_t pickWeapon(uint32_t const* list, int count) {
+// First usable hash of a list, or -1 when every one is blacklisted.
+int pickWeaponIndex(uint32_t const* list, int count) {
     for (int i = 0; i < count; ++i)
-        if (!weaponHashBlacklisted(list[i])) return list[i];
-    return 0;
+        if (!weaponHashBlacklisted(list[i])) return i;
+    return -1;
 }
 
 void giveWeaponsFor(KeroHandle ped, int type, int tier) {
     if (!hasGiveWeapon()) return;
     bool any = false;
-    const uint32_t sidearm = pickWeapon(kTierWeapons[0], 2);
-    if (sidearm) any = weaponGiveAttempt(ped, sidearm, 60, 0) || any;
+    const int sideSlot = pickWeaponIndex(kTierWeapons[0], 2);
+    if (sideSlot >= 0)
+        any = weaponGiveAttempt(ped, kTierWeapons[0][sideSlot], 60, 0, "T0", sideSlot) || any;
     uint32_t primary = 0;
+    int primarySlot = -1;
+    int primaryTier = 0;
     int ammo = 300;
     if (tier >= 4 && (rnd() % 4u) == 0) {
-        primary = pickWeapon(kTierWeapons[4], kTierWeaponCount[4]);
+        primarySlot = pickWeaponIndex(kTierWeapons[4], kTierWeaponCount[4]);
+        primaryTier = 4;
         ammo = 10;
     } else {
-        const int t = tier >= 4 ? 3 : weaponTierFor(type, tier);
-        primary = pickWeapon(kTierWeapons[t], kTierWeaponCount[t]);
+        primaryTier = tier >= 4 ? 3 : weaponTierFor(type, tier);
+        primarySlot = pickWeaponIndex(kTierWeapons[primaryTier], kTierWeaponCount[primaryTier]);
     }
-    if (primary) any = weaponGiveAttempt(ped, primary, ammo, 1) || any;
+    if (primarySlot >= 0) {
+        primary = kTierWeapons[primaryTier][primarySlot];
+        any = weaponGiveAttempt(ped, primary, ammo, 1, kTierNames[primaryTier], primarySlot) || any;
+    }
     if (!any) g_api->ped_arm_set(g_api->context, ped, armSetForTier(tier));
 }
 
@@ -3753,9 +3814,10 @@ void aaArmJob(void* user) {
         if (!g_live || !g_api || !handleValid(h)) continue;
         bool ok = false;
         if (hasGiveWeapon()) {
-            for (uint32_t hash : kAaLaunchers) {
+            for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
+                const uint32_t hash = kAaLaunchers[i];
                 if (weaponHashBlacklisted(hash)) continue;
-                if (weaponGiveAttempt(h, hash, 20, 1)) {
+                if (weaponGiveAttempt(h, hash, 20, 1, "AA", i)) {
                     ok = true;
                     break;
                 }
@@ -4079,12 +4141,8 @@ void startWar() {
     g_escUpgrades = 0;
     g_weaponOk = 0;
     g_weaponFailed = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_weaponMutex);
-        for (int i = 0; i < g_weaponFailUsed; ++i) g_weaponFails[i] = WeaponHashFail{};
-        g_weaponFailUsed = 0;
-        g_weaponBlacklisted = 0;
-    }
+    // 0.5.4: counters are per war; the learned hash blacklist is not. It stays for the whole addon session so
+    // the next war does not spend three failed gives rediscovering a bad hash. addonInit clears it on reload.
     g_airSent = g_airLost = g_airRappelled = 0;
     g_airJobs = 0;
     g_airReserve = 0;
@@ -4349,16 +4407,32 @@ void stopWar(const char* reason) {
     if (g_warEscalation)
         logf(KEROSENE_LOG_INFO, "escalation: max tier %d, upgrades %d, weapon gives %d ok/%d failed", maxTier,
              upgrades, weaponOk, weaponFailed);
-    // 0.4.1: report every hash that failed a give once per war, and what was blacklisted.
+    // 0.4.1: report every hash that failed a give once per war, and what was blacklisted. 0.5.4: name the
+    // table/slot and log a once-per-session summary of hashes learned bad during play.
     {
         std::lock_guard<std::mutex> lock(g_weaponMutex);
-        for (int i = 0; i < g_weaponFailUsed; ++i)
-            if (g_weaponFails[i].failures > 0)
-                logf(KEROSENE_LOG_INFO, "weapon hash %08X: %d failed give(s)%s", unsigned(g_weaponFails[i].hash),
-                     g_weaponFails[i].failures, g_weaponFails[i].blacklisted ? ", blacklisted" : "");
+        char learned[512];
+        size_t learnedLen = size_t(snprintf(learned, sizeof(learned), "weapon hash session summary (learned):"));
+        for (int i = 0; i < g_weaponFailUsed; ++i) {
+            const WeaponHashFail& f = g_weaponFails[i];
+            if (f.failures > 0)
+                logf(KEROSENE_LOG_INFO, "weapon hash %08X (%s slot %d): %d failed give(s) this session%s",
+                     unsigned(f.hash), f.table, f.slot, f.failures, f.blacklisted ? ", blacklisted" : "");
+            if (f.blacklisted && !isKnownBadWeapon(f.hash) && learnedLen < sizeof(learned) - 1)
+                learnedLen += size_t(snprintf(learned + learnedLen, sizeof(learned) - learnedLen,
+                                              " %08X (%s slot %d);", unsigned(f.hash), f.table, f.slot));
+        }
+        if (!g_sessionLearnedSummaryLogged && learnedLen > size_t(strlen("weapon hash session summary (learned):"))) {
+            g_sessionLearnedSummaryLogged = true;
+            if (learnedLen < sizeof(learned) - 1)
+                snprintf(learned + learnedLen, sizeof(learned) - learnedLen,
+                         " kept across wars; reset on addon reload");
+            logLine(KEROSENE_LOG_INFO, learned);
+        }
     }
     if (g_weaponBlacklisted > 0)
-        logf(KEROSENE_LOG_INFO, "weapon hashes blacklisted: %d (ped_arm_set fallback for the rest of the war)",
+        logf(KEROSENE_LOG_INFO,
+             "weapon hashes blacklisted: %d (ped_arm_set fallback; kept for this session until addon reload)",
              g_weaponBlacklisted);
     logf(KEROSENE_LOG_INFO, "recruits adopted %d, released %d, died %d", recruitsAdopted, recruitsReleased,
          recruitsDied);
@@ -5743,6 +5817,17 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_live = false;
     g_cancelSpawn = true;
     ++g_warEpoch;
+    // 0.5.4: a reload starts a new session: forget learned hash failures and reset both once-per-session
+    // summary guards. War start/ stop no longer touch this memo.
+    {
+        std::lock_guard<std::mutex> lock(g_weaponMutex);
+        for (int i = 0; i < g_weaponFailUsed; ++i) g_weaponFails[i] = WeaponHashFail{};
+        g_weaponFailUsed = 0;
+        g_weaponBlacklisted = 0;
+    }
+    g_sessionWeaponSummaryLogged = false;
+    g_sessionLearnedSummaryLogged = false;
+    logSessionWeaponSummary();
     g_warActive = false;
     g_startItem = 0;
     g_fighters.clear();

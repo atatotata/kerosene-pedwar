@@ -19,6 +19,18 @@ Kerosene World API (addon ABI 1.2).
 - A `KEROSENE_LIMIT` now reports where the owned slots went: `slotUsageText` appends `unaccounted = cap - listed`
   so the 33/48 field log no longer hides the gap between Ped War's bookkeeping and Kerosene's real count. Kerosene
   0.12 writes the matching `world: <addon> ped limit: ...` / `vehicle limit: ...` diagnostic.
+- Weapon hashes that never give: the 12/16 field run blacklisted eight tier hashes after three failed gives
+  each (`23046C43`, `D61F5F2D`, `886950EC`, `47DA1DB2`, `A8E92E55`, `A1A410AF`, `534C170A`, `9A4E3D8B`).
+  Kerosene's give task finished while `HAS_PED_GOT_WEAPON` stayed false, so `ped_give_weapon` returned
+  `KEROSENE_ERROR`. The tier tables now use hashes from Kerosene's own in-game-checked Loadout presets of
+  the same class (Vom Feuer VF5 SMG, Girardi AZ1200 shotgun, Kozlov KZ-59, AdB M350, Fairview FF-50 and
+  Hillinger M306), keeping the SMG/shotgun/rifle/heavy/marksman flavour of each faction slot.
+- Give status: only `KEROSENE_OK` counts as a successful give. The old `3`/`5` "still running"/"done" codes
+  were Kerosene's internal give-item task states in `ViceHook.log`, not `ped_give_weapon` return codes
+  (3 is `KEROSENE_BAD_HANDLE`, 5 `KEROSENE_UNSUPPORTED_ABI`).
+- Learned weapon blacklist: three failures now blacklist a hash for the whole addon session, not just the
+  current war; reload is the only reset. Warnings and the stop summary name the table and slot of origin,
+  and a once-per-session summary lists the retired bad hashes and any new ones learned while playing.
 
 ## [0.5.3] - 2026-12-15
 
