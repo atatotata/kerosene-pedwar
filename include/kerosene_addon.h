@@ -1,6 +1,6 @@
 /* Kerosene addon API, version 1.2 (Kerosene 0.12.1 and later; 1.0 and 1.1: Kerosene 0.10.0 and later). See docs/ADDONS.md.
  * By NaVAWU (github.com/NaVAWU), pull request #30. 1.2, spawning through Kerosene: Kyuhl (github.com/Kyuhl), pull request #102.
- * 1.2 in this fork also appends the World API after Kyuhl's fields (ABI minor 3): everything from player_pos down. Check
+ * This fork (ABI 1.3, minor 3) also appends the World API after Kyuhl's seven 1.2 fields: everything from player_pos down. Check
  * KEROSENE_API_HAS(api, field) before using it; upstream 0.12.1+ has a shorter table (minor 2) and the check is false.
  * An addon exports kerosene_addon_info and kerosene_addon_init (required) and kerosene_addon_shutdown (optional).
  * Everything runs on Kerosene's UI fiber: return quickly and never wait. Use post_job for work that must wait. */

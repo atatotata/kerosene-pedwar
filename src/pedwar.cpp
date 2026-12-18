@@ -3326,7 +3326,7 @@ void drainTransports() {
         if (r.type == TR_BOAT) {
             g_api->boat_drive_to(g_api->context, t.veh, t.target, 15.f, 1);
         } else if (r.type == TR_TRAIN) {
-            g_api->train_speed(g_api->context, t.veh, 6.f);
+            if (KEROSENE_API_HAS(g_api, train_speed)) g_api->train_speed(g_api->context, t.veh, 6.f);
         } else if (r.type == TR_LAND) {
             KeroVec3 runway = r.target;
             g_api->air_task(g_api->context, t.veh, KEROSENE_AIR_LAND_RUNWAY, runway, KEROSENE_HANDLE_NONE, 30.f, 0.f,
@@ -3449,13 +3449,13 @@ void updateTransports(double dt) {
                 }
             } else if (t.type == TR_TRAIN) {
                 if (dist3(t.pos, t.target) <= 150.f || t.timer >= 30.0) {
-                    g_api->train_speed(g_api->context, t.veh, 0.f);
+                    if (KEROSENE_API_HAS(g_api, train_speed)) g_api->train_speed(g_api->context, t.veh, 0.f);
                     logf(KEROSENE_LOG_INFO, "transport %d (train): stopping at the station", t.index);
                     ++g_trArrived[t.type];
                     t.phase = TP_UNLOAD;
                     t.timer = 0.0;
                 } else if (t.timer >= kTrainGiveUp) {
-                    g_api->train_speed(g_api->context, t.veh, 0.f);
+                    if (KEROSENE_API_HAS(g_api, train_speed)) g_api->train_speed(g_api->context, t.veh, 0.f);
                     logf(KEROSENE_LOG_INFO, "transport %d (train): gave up after %.0f s", t.index, t.timer);
                     ++g_trGaveUp[t.type];
                     t.phase = TP_UNLOAD;
