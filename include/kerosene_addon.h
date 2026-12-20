@@ -38,7 +38,8 @@ enum {
     KEROSENE_LIMIT = 7,  /* a size or count limit was reached */
     KEROSENE_NOT_ACTIVE = 8,  /* the addon is off, faulted or going away */
     KEROSENE_NOT_IN_JOB = 9,  /* (ABI 1.2) the call must be made from inside one of your own post_job jobs */
-    KEROSENE_WRONG_FIBER = KEROSENE_NOT_IN_JOB  /* World API spelling of the same code */
+    KEROSENE_WRONG_FIBER = KEROSENE_NOT_IN_JOB,  /* World API spelling of the same code */
+    KEROSENE_UNSUPPORTED = 10  /* this game build can't do it (e.g. it has no ammo native that works) */
 };
 
 /* Why kerosene_addon_init is being called (api->init_reason). */
@@ -539,7 +540,16 @@ typedef struct KeroseneApiV1 {
      * it leaves your owned list. Kerosene never deletes an adopted ped, not even when your addon stops or reloads.
      * KEROSENE_BAD_HANDLE when the ped is not one you adopted. */
     int32_t(KEROSENE_CALL* ped_release)(void* ctx, KeroHandle ped);
+    /* ---- Ped ammo (ABI 1.3) ---- */
+    /* Rounds an owned ped carries for `weapon` (0 = the weapon in hand). KEROSENE_OK and *out_total, or KEROSENE_BAD_HANDLE
+     * (not yours / dead), KEROSENE_UNSUPPORTED when this game build can't read it. UI or worker. */
+    int32_t(KEROSENE_CALL* ped_ammo_get)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t* out_total);
+    /* Sets the rounds an owned ped carries for `weapon` (0 = in hand) and, with KEROSENE_AMMO_FINITE in flags, makes the ped
+     * use them up (no infinite ammo, no infinite clip); without it, restores the game's default. Worker only. */
+    int32_t(KEROSENE_CALL* ped_ammo_set)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags);
 } KeroseneApiV1;
+
+enum { KEROSENE_AMMO_FINITE = 1, KEROSENE_AMMO_STRIP_WHEN_EMPTY = 2 };
 
 /* Modes for air_task. */
 enum { KEROSENE_AIR_GOTO = 0, KEROSENE_AIR_CIRCLE = 1, KEROSENE_AIR_CHASE = 2, KEROSENE_AIR_LAND = 3,

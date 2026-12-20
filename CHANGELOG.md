@@ -5,6 +5,36 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
+## [Unreleased] - 0.5.5-dev
+
+### Added
+
+- Finite Ammo (**Combat > Finite Ammo**, off by default) gives every armed participant a limited ammo budget
+  per war through the ABI 1.3 ped-ammo calls `ped_ammo_set` / `ped_ammo_get` (Kerosene emulates the rounds: a
+  FINITE set tracks a shot-counted estimate and `ped_ammo_get` reports it, `KEROSENE_UNSUPPORTED` for untracked
+  peds). **Ammo per Fighter** picks 60/120/240/480 rounds (default 120; sidearm budget/4, T4 explosive and AA
+  launcher budget/12, at least 3-10) and applies to every weapon-give and `ped_arm_set` arm site: spawned
+  fighters, car/air/transport crews, recruits (adopted peds), AA gunners and escalation tier upgrades.
+- **When Empty**: Melee (budget set with `FINITE | STRIP_WHEN_EMPTY`; at 0 Kerosene strips the gun and the fighter
+  gets Baseball Bat `0x29E48687` once via `ped_give_weapon`, pinned to Assault), Retreat (`FINITE` only;
+  `ped_go_to` the faction anchor, skipped by retargeting, stalemate push and pursuit), or Resupply at anchor
+  (`FINITE` only; after 10 s within 15 m of the anchor a worker job re-gives the loadout and sets the budget
+  again). An empty fighter logs `ammo: fighter N empty (faction F) -> melee|retreat|resupply`; the 5 s telemetry
+  adds `ammo empty N, resupplied M (budget B)` and the war-end summary `ammo: budget B rounds, empty N,
+  resupplied M`. Polling is a round robin of at most 3 `ped_ammo_get` calls per tick and at most one per fighter
+  every ~2 s; any non-OK read is unknown, never empty.
+- Releases restore the game default: a released adopted recruit untracks and `ped_release`s in one worker job,
+  and the cleanup worker job untracks every surviving finite fighter before despawn (stop, shutdown, reclaims).
+- On a Kerosene without `ped_ammo_set` the Finite Ammo row becomes a "Needs Kerosene with ped_ammo_set (ABI 1.3)"
+  info row, one warning is logged, and ammo stays infinite.
+
+### Notes
+
+- `include/kerosene_addon.h` carries the ABI 1.3 ped-ammo fields (`ped_ammo_get`, `ped_ammo_set`,
+  `KEROSENE_AMMO_FINITE`, `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, `KEROSENE_UNSUPPORTED = 10`) appended by hand from the
+  Kerosene ammo lane's contract. TODO: re-pin the header from the Kerosene checkout (`tools\vendor-header.ps1`)
+  and update `include/VENDORED.md` once that lane lands.
+
 ## [0.5.4] - 2026-12-16
 
 ### Fixed

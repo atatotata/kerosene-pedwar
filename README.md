@@ -109,6 +109,12 @@ The current header comes from `atatotata/Kerosene` `feature/world-api`; the
 pinned commit is in `include/VENDORED.md` and the release workflow builds the
 bundled Kerosene from that exact commit.
 
+**Re-pin TODO (0.5.5-dev):** the ABI 1.3 ped-ammo block (`ped_ammo_get`, `ped_ammo_set`,
+`KEROSENE_AMMO_FINITE`, `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, `KEROSENE_UNSUPPORTED = 10`) was appended to
+`include\kerosene_addon.h` by hand from the Kerosene ammo lane's contract. `VENDORED.md` still names the old
+commit; re-pin the header from the Kerosene checkout with `tools\vendor-header.ps1 -From <kerosene>\include`
+once that lane lands, so `VENDORED.md` matches the real commit again.
+
 To build and package a release locally, run `tools\package.ps1`. It builds and
 writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
 and `LICENSE`. Pass `-KeroseneDir <built Kerosene checkout>` to also write
@@ -144,6 +150,10 @@ Addons > Ped War
     Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
     Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
     Pursuit                            Squad | Individual (default Squad)
+    Finite Ammo                        every armed fighter runs out of ammo (default off; needs
+                                       Kerosene with ped_ammo_set, else an info row says so)
+    Ammo per Fighter                   60 rounds | 120 rounds | 240 rounds | 480 rounds (default 120)
+    When Empty                         Melee | Retreat | Resupply at anchor (default Melee)
   Escalation >
     Escalation                         raise weapons and vehicles over time (default off)
     Step every                         minutes per tier, 1-10 (default 2)
@@ -417,6 +427,37 @@ near the faction anchor, rappels each passenger below 40 m (or after 15 s) and t
 fighters, then circles. An aircraft whose pilot dies, or that sits below 2 m for 10 s while not landing, is
 removed. Stop paths despawn aircraft along with cars.
 
+## Finite ammo
+
+**Combat > Finite Ammo** (default **off**) gives every armed participant a limited ammo budget per war. It needs
+the ABI 1.3 ped-ammo calls `ped_ammo_set` / `ped_ammo_get`; on a Kerosene without them the toggle is replaced by a
+`Needs Kerosene with ped_ammo_set (ABI 1.3)` info row and one line is logged, and the war runs with infinite ammo
+as before. Kerosene emulates the rounds (this game build has no native that reads or writes NPC ammo): a FINITE
+set tracks an estimate counted down from the shots it sees, and `ped_ammo_get` returns that estimate.
+
+- **Ammo per Fighter**: 60, 120, 240 or 480 rounds (default 120). The budget applies to the gun in hand (weapon 0)
+  of every fighter armed by the war: spawned fighters, car, air and transport crews, recruits (adopted peds), AA
+  gunners and tier upgrades. On top of the game's own gives the budget is set with `ped_ammo_set(..., FINITE)` on
+  the worker fiber as each fighter is armed: the T0 sidearm gets a quarter of the budget (at least 10), the tier
+  primary the full budget, T4 explosives a twelfth (at least 3), and the AA launcher a twelfth (at least 3).
+  Escalation tier weapons use the same budget. With Finite Ammo off nothing changes (gives stay at 60/300/10/20).
+- **When Empty**:
+  - **Melee** (default): the budget is set with `FINITE | STRIP_WHEN_EMPTY`; at 0 Kerosene removes the empty gun's
+    class, the fighter gets the proven Baseball Bat (`0x29E48687`) once via `ped_give_weapon`, is pinned to the
+    Assault style and keeps fighting its target.
+  - **Retreat**: `FINITE` only. At 0 the fighter is ordered `ped_go_to` the faction anchor and is skipped by
+    retargeting, the stalemate push and pursuit until it has rounds again.
+  - **Resupply at anchor**: `FINITE` only. The fighter retreats like Retreat; after 10 s within 15 m of the anchor
+    a worker job re-gives the loadout (`ped_give_weapon`) and sets the budget again (`ped_ammo_set`).
+- Polling: a round robin checks at most 3 fighters per tick with `ped_ammo_get`, never more than once per fighter
+  every ~2 s. Any non-OK read (a dead handle, or `KEROSENE_UNSUPPORTED` for a ped that is no longer tracked) is
+  treated as unknown, never as empty.
+- Restores: releasing an adopted recruit runs the untrack (`ped_ammo_set` without FINITE) and the `ped_release`
+  in one worker job; stopping the war restores every surviving finite fighter in the cleanup worker job before
+  despawn. Releasing the untracked ped returns the game's default ammo behaviour.
+- The settings are snapshotted at war start (budget and When Empty are fixed for the war; changing them mid-war
+  applies to the next war).
+
 ## World-ped cap
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
@@ -464,6 +505,12 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),
   a rappel line, and the 5 s status line above. AA crew changes log `aa: faction f assigns k gunners vs air N`
   only when the set of gunners changes; `air N left the AA range` logs once per loss of target.
+- Finite ammo (0.5.5-dev): `pedwar: ammo: finite, budget B rounds per fighter, when empty: melee|retreat|resupply`
+  at war start (or one `pedwar: ammo: Finite Ammo is on but this Kerosene has no ped_ammo_set; ammo stays infinite
+  this war` line when the API is missing); `pedwar: ammo: fighter N empty (faction F) -> melee|retreat|resupply`
+  once per empty episode; a `pedwar: ammo: ped_ammo_set(FINITE|FINITE|STRIP, B rounds) failed rc R` warning on a
+  failed set. The 5 s telemetry line adds `ammo empty N, resupplied M (budget B)` and the war-end summary adds
+  `pedwar: ammo: budget B rounds, empty N, resupplied M` when the war started with Finite Ammo on.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped.
@@ -485,6 +532,9 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   without it the car rows are replaced by `Needs Kerosene with vehicle World API` and car waves never run.
 - **Weapons:** escalation uses `ped_give_weapon` when the World API has it; without it fighters fall back to the
   engine's Basic/medium/Heavy `ped_arm_set` loadout for their tier, so exact per-tier guns need the newer header.
+- **Finite ammo:** needs `ped_ammo_get` and `ped_ammo_set` (ABI 1.3). Without them the **Finite Ammo** row is a
+  `Needs Kerosene with ped_ammo_set (ABI 1.3)` info row, one line is logged, and ammo stays infinite. Rounds are
+  Kerosene's estimate (this build has no NPC ammo native), not the game's own count.
 - **Aircraft:** need `spawn_air_crew`, `air_task`, `ped_rappel` and `entity_height_above_ground`. Without them
   the aircraft rows show a requirement row and no aircraft are sent; everything else still runs.
 - **Transport:** boats need `find_water_spawn`, `find_shore`, `spawn_boat_crew`, `boat_drive_to` and `boat_anchor`;
