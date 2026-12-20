@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -253,8 +254,16 @@ struct Fighter {
     int ammoEmptyAction = -1;
     double ammoEmptyAt = 0.0;   // resupply: when the empty was first handled
     double ammoLastCheck = -1e9;
-    bool ammoResupplyPending = false;  // resupply (re-give + set) queued on the worker; counted when a read is > 0
-    bool ammoMeleeGiven = false;       // melee mode: the one-time proven melee weapon give was queued after the strip
+    // 0.5.5 review: the worker reports melee/resupply outcomes back (AmmoJobResult); the UI fiber clears these flags and
+// decides on a retry. ammoResupplyPending = item in flight; ammoResupplyCounting = the worker's resupply worked,
+// count it (g_ammoResupplied) when a read sees rounds again.
+bool ammoResupplyPending = false;
+bool ammoResupplyCounting = false;
+    bool ammoMeleeGiven = false;       // melee mode: the proven melee weapon give went through after the strip
+bool ammoMeleePending = false;     // melee bat give queued on the worker, result not back yet
+bool ammoMeleeRetry = false;       // the bat give failed once: retry it on a later pass
+bool ammoMeleeSidearm = false;     // melee mode: the sidearm was re-given and tracked once (do not loop it)
+int ammoMeleeTries = 0;            // bat give attempts queued this empty episode
 };
 
 std::vector<Fighter> g_fighters;
@@ -322,11 +331,14 @@ double g_catchUpTimer = 0.0;
 double g_slotLogTimer = -1e9;     // 0.5.3: rate limit for "spawn still at the limit" usage logs
 bool g_warEscalation = false;     // 0.5.3: escalation was on when this war started (summary is per war)
 // 0.5.5 finite ammo state: per-war snapshots + counters; polling cursor lives with the pass itself.
+// 0.5.5 review: the snapshot (g_warFiniteAmmo, budget, When Empty) is the ONLY thing arm sites and the empty pass
+// read; the live menu settings are copied here by startWar, so changes mid-war apply to the next war.
 bool g_warFiniteAmmo = false;
 int g_warAmmoBudgetIdx = 1;
 int g_warAmmoEmpty = 0;
 int g_ammoEmptyCount = 0, g_ammoResupplied = 0;
 bool g_ammoUnavailableLogged = false;
+bool g_ammoUntrackedLogged = false;  // one line per session if ped_ammo_set answers KEROSENE_UNSUPPORTED
 size_t g_ammoCursor = 0;
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
@@ -602,7 +614,8 @@ struct ArmItem {
     int type = 0;
     int kind = 0;
     // 0.5.5 finite ammo kinds: 0 = arm (loadout / tier set), 1 = cap the rounds in hand only (no re-give),
-    // 2 = resupply (re-give the loadout, then cap), 3 = melee (give the proven bat once after Kerosene strips the gun).
+    // 2 = resupply (re-give the loadout, then cap), 3 = melee (give the proven bat once after Kerosene strips the
+    // gun; type 1 = also re-give and equip the T0 sidearm and track it, 0 = bat only).
 };
 enum { ARM_ARM = 0, ARM_AMMO_ONLY = 1, ARM_RESUPPLY = 2, ARM_MELEE = 3 };
 std::vector<ArmItem> g_armPending;
@@ -874,12 +887,14 @@ bool hasAmmoSet() { return g_api && KEROSENE_API_HAS(g_api, ped_ammo_set); }
 bool hasAmmoGet() { return g_api && KEROSENE_API_HAS(g_api, ped_ammo_get); }
 
 // ---- finite ammo helpers (0.5.5) -------------------------------------------------------------
-// Per-fighter budget for the war in progress (warming/setting-change safe: falls back to the live setting).
+// 0.5.5 review (M2): the war snapshot is the only rule. startWar copies the live settings into
+// g_warFiniteAmmo / g_warAmmoBudgetIdx / g_warAmmoEmpty; every arm site, the empty pass, resupply and the melee
+// queues read only those, so turning Finite Ammo on/off or changing the budget mid-war applies to the next war.
 const int kAmmoBudgets[4] = {60, 120, 240, 480};
-int ammoBudget() { return kAmmoBudgets[clampInt(g_warActive ? g_warAmmoBudgetIdx : g_ammoBudgetIdx, 0, 3)]; }
-bool ammoLive() { return g_finiteAmmo && hasAmmoSet(); }  // applies on any fighter this war can arm
-// "When Empty" mode in force: the war's snapshot while a war runs, else the live setting (0 melee, 1 retreat, 2 resupply).
-int ammoEmptyMode() { return clampInt(g_warActive ? g_warAmmoEmpty : g_ammoEmpty, 0, 2); }
+int ammoBudget() { return kAmmoBudgets[clampInt(g_warAmmoBudgetIdx, 0, 3)]; }
+bool warAmmoOn() { return g_warFiniteAmmo && hasAmmoSet(); }  // this war runs finite and Kerosene can track it
+// "When Empty" mode in force for this war (0 melee, 1 retreat, 2 resupply).
+int ammoEmptyMode() { return clampInt(g_warAmmoEmpty, 0, 2); }
 // ABI 1.3 contract: Melee asks Kerosene itself to strip the empty weapon (STRIP_WHEN_EMPTY); Retreat and Resupply
 // keep the gun in hand and only use FINITE.
 uint32_t ammoSetFlags() {
@@ -887,39 +902,85 @@ uint32_t ammoSetFlags() {
 }
 // Proven melee weapon from Kerosene's weapons.txt catalog (Bodyguards+ gives it reliably): Baseball Bat.
 const uint32_t kAmmoMeleeHash = 0x29E48687u;
-void logAmmoUnavailableOnce() {  // setting on but this Kerosene build has no ped ammo: say so once per session
-    if (!g_ammoUnavailableLogged && g_finiteAmmo) {
+void logAmmoUnavailableOnce() {  // setting on but this Kerosene build has no ped_ammo_set: say so once per session
+    if (!g_ammoUnavailableLogged) {
         g_ammoUnavailableLogged = true;
         logLine(KEROSENE_LOG_WARNING,
-                "ammo: Finite Ammo is on but this Kerosene cannot track ped ammo (no ped_ammo_set, or it returned "
-                "KEROSENE_UNSUPPORTED); ammo stays infinite this session");
+                "ammo: Finite Ammo is on but this Kerosene has no ped_ammo_set; ammo stays infinite this session");
     }
 }
+// 0.5.5 review (Low): ammo warnings are rate limited: at most one line per 10 s per reason, from either fiber.
+enum { AMMO_WARN_SET = 0, AMMO_WARN_RESTORE = 1, AMMO_WARN_MELEE = 2, AMMO_WARN_COUNT = 3 };
+std::mutex g_ammoWarnMutex;
+double g_ammoWarnAt[AMMO_WARN_COUNT] = {-1e9, -1e9, -1e9};
+bool ammoWarnDue(int reason) {
+    if (reason < 0 || reason >= AMMO_WARN_COUNT) return false;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(g_ammoWarnMutex);
+    if (now - g_ammoWarnAt[reason] < 10.0) return false;
+    g_ammoWarnAt[reason] = now;
+    return true;
+}
 
-// Worker fiber: make the ped use up `total` rounds of its current weapon (weapon 0). Only when Finite Ammo is on
-// and the running Kerosene has ped_ammo_set; any non-OK is logged once per call site and never fatal.
-void applyFiniteAmmo(KeroHandle ped, int total) {
-    if (!g_finiteAmmo || !handleValid(ped)) return;
+// Worker fiber: make the ped use up `total` rounds of its current weapon (weapon 0) under this war's snapshot
+// (g_warFiniteAmmo, budget and When Empty). Returns KEROSENE_OK or the ped_ammo_set error; non-OK is never fatal
+// and is logged rate limited (one line per 10 s per reason). KEROSENE_BAD_ARG means nothing is in hand (weapon 0
+// with empty hands): callers re-give first (resupply / melee paths) instead of relying on this set.
+int32_t applyFiniteAmmo(KeroHandle ped, int total) {
+    if (!g_warFiniteAmmo || !handleValid(ped)) return KEROSENE_ERROR;
     if (!hasAmmoSet()) {
         logAmmoUnavailableOnce();
-        return;
+        return KEROSENE_ERROR;
     }
     if (total < 0) total = 0;
     const uint32_t flags = ammoSetFlags();
+    const char* flagName = (flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY) ? "FINITE|STRIP" : "FINITE";
     const int32_t rc = g_api->ped_ammo_set(g_api->context, ped, 0u, total, flags);
-    if (rc != KEROSENE_OK && rc != KEROSENE_UNSUPPORTED)
-        logf(KEROSENE_LOG_WARNING, "ammo: ped_ammo_set(%s, %d rounds) failed rc %d; fighter stays infinite",
-             (flags & KEROSENE_AMMO_STRIP_WHEN_EMPTY) ? "FINITE|STRIP" : "FINITE", total, int(rc));
-    else if (rc == KEROSENE_UNSUPPORTED)
-        logAmmoUnavailableOnce();  // Kerosene says this build can't track ammo: same "stays infinite" outcome
+    if (rc == KEROSENE_UNSUPPORTED) {
+        // 0.5.5 review (Low): not fatal and not repeated; one "untracked" line per session.
+        if (!g_ammoUntrackedLogged) {
+            g_ammoUntrackedLogged = true;
+            logLine(KEROSENE_LOG_INFO,
+                    "ammo: ped_ammo_set answered KEROSENE_UNSUPPORTED (ped not tracked); fighter stays infinite");
+        }
+    } else if (rc == KEROSENE_BAD_ARG) {
+        if (ammoWarnDue(AMMO_WARN_SET))
+            logf(KEROSENE_LOG_WARNING, "ammo: ped_ammo_set(%s, %d rounds) skipped: nothing in hand (rc %d)", flagName,
+                 total, int(rc));
+    } else if (rc != KEROSENE_OK) {
+        if (ammoWarnDue(AMMO_WARN_SET))
+            logf(KEROSENE_LOG_WARNING, "ammo: ped_ammo_set(%s, %d rounds) failed rc %d; fighter stays infinite", flagName,
+                 total, int(rc));
+    }
     // Worker callers never touch g_fighters: Fighter::ammoFinite is set on the UI fiber when the row is pushed.
+    return rc;
 }
 
-// Worker fiber only (ped_ammo_set is worker-only): a non-FINITE set untracks the ped, which restores the game's
-// default ammo behaviour. Callers on the UI fiber queue ammoReleaseJob instead.
-void restoreGameAmmo(KeroHandle ped) {
-    if (!g_api || !handleValid(ped) || !hasAmmoSet()) return;
-    g_api->ped_ammo_set(g_api->context, ped, 0u, 0, 0);
+// Worker fiber only (ped_ammo_set is worker-only): a set without FINITE untracks the ped, which restores the game's
+// default ammo behaviour. 0.5.5 review (M3): per the Kerosene contract the untrack runs first and returns OK even
+// when the ped has no weapon in hand (weapon 0 only resolves what is tracked; it is not a BAD_ARG here), so the
+// restore works for stripped/empty hands too. Callers on the UI fiber queue ammoReleaseJob instead.
+int32_t restoreGameAmmo(KeroHandle ped) {
+    if (!g_api || !handleValid(ped) || !hasAmmoSet()) return KEROSENE_ERROR;
+    const int32_t rc = g_api->ped_ammo_set(g_api->context, ped, 0u, 0, 0);
+    if (rc != KEROSENE_OK && ammoWarnDue(AMMO_WARN_RESTORE))
+        logf(KEROSENE_LOG_WARNING, "ammo: untrack (ped_ammo_set without FINITE) failed rc %d; ped stays tracked", int(rc));
+    return rc;
+}
+
+// Worker -> UI results for ARM_MELEE / ARM_RESUPPLY. The worker cannot touch g_fighters, so armJob posts the
+// outcome here and ammoEmptyPass drains it on the UI fiber: clears the pending flags and decides on a retry.
+struct AmmoJobResult {
+    KeroHandle h{};
+    int kind = 0;
+    int32_t rc = KEROSENE_OK;
+};
+std::vector<AmmoJobResult> g_ammoJobResults;
+std::mutex g_ammoResultMutex;
+void postAmmoResult(const KeroHandle& h, int kind, int32_t rc) {
+    if (!g_api || !g_live) return;
+    std::lock_guard<std::mutex> lock(g_ammoResultMutex);
+    g_ammoJobResults.push_back(AmmoJobResult{h, kind, rc});
 }
 // Worker job: untrack a released adopted recruit (default ammo back), then hand the ped back to the game. Both steps
 // must run in that order on the worker: ped_ammo_set is worker-only and needs the ped still owned.
@@ -1015,11 +1076,13 @@ int pickWeaponIndex(uint32_t const* list, int count) {
     return -1;
 }
 
-void giveWeaponsFor(KeroHandle ped, int type, int tier) {
-    if (!hasGiveWeapon()) return;
-    // 0.5.5 finite ammo: an active budget replaces the game's big gives (300, explosives 10). Tier-scale:
+// Returns the ped_ammo_set result when a finite budget was applied, else KEROSENE_OK (or KEROSENE_ERROR without
+// ped_give_weapon). Resupply uses the result to decide whether the attempt worked.
+int32_t giveWeaponsFor(KeroHandle ped, int type, int tier) {
+    if (!hasGiveWeapon()) return KEROSENE_ERROR;
+    // 0.5.5 finite ammo: this war's snapshot budget replaces the game's big gives (300, explosives 10). Tier-scale:
     // T0-T2: budget; T3: budget; T4 explosive: budget/12 (min 3) so launchers are precious, not the budget.
-    const bool finite = ammoLive();
+    const bool finite = warAmmoOn();
     const int sideAmmo = finite ? std::max(10, ammoBudget() / 4) : 60;
     bool any = false;
     const int sideSlot = pickWeaponIndex(kTierWeapons[0], 2);
@@ -1041,12 +1104,13 @@ void giveWeaponsFor(KeroHandle ped, int type, int tier) {
         primary = kTierWeapons[primaryTier][primarySlot];
         any = weaponGiveAttempt(ped, primary, ammo, 1, kTierNames[primaryTier], primarySlot) || any;
         // In-hand weapon is the primary (equip 1): cap it to the budget (explosives keep their small cap).
-        if (any && finite) applyFiniteAmmo(ped, ammo);
+        if (any && finite) return applyFiniteAmmo(ped, ammo);
     }
     if (!any) {
         g_api->ped_arm_set(g_api->context, ped, armSetForTier(tier));
-        if (finite) applyFiniteAmmo(ped, ammoBudget());  // arm_set only: cap the weapon in hand (weapon 0)
+        if (finite) return applyFiniteAmmo(ped, ammoBudget());  // arm_set only: cap the weapon in hand (weapon 0)
     }
+    return KEROSENE_OK;
 }
 
 // Arms a fighter spawned on the worker fiber. Escalation on and the API present: tier loadout; escalation
@@ -1060,30 +1124,35 @@ void armSpawnedFighter(KeroHandle ped, int type) {
             return;
         }
         g_api->ped_arm_set(g_api->context, ped, armSetForTier(tier));
-        if (ammoLive()) applyFiniteAmmo(ped, ammoBudget());  // arm_set only: cap weapon 0 after
+        if (warAmmoOn()) applyFiniteAmmo(ped, ammoBudget());  // arm_set only: cap weapon 0 after
         return;
     }
     g_api->ped_arm_set(g_api->context, ped, 2);  // Heavy loadout
-    if (ammoLive()) applyFiniteAmmo(ped, ammoBudget());
+    if (warAmmoOn()) applyFiniteAmmo(ped, ammoBudget());
 }
 
 // ---- finite ammo: empty-fighter pass (0.5.5) -----------------------------------------------
 // Kerosene emulates ped ammo (no native reads/writes NPC rounds on this build): ped_ammo_set with FINITE counts
-// the rounds down from the shots it sees and reports the estimate back from ped_ammo_get. With STRIP_WHEN_EMPTY
-// Kerosene itself removes the empty weapon's class at 0. The budget was set with FINITE only (retreat/resupply)
-// or FINITE|STRIP_WHEN_EMPTY (melee).
+// the rounds down from the shots it sees and reports the estimate back from ped_ammo_get. It holds ONE entry per
+// ped (a new set replaces it). With STRIP_WHEN_EMPTY Kerosene itself removes the empty weapon's class at 0. The
+// budget was set from this war's snapshot, with FINITE only (retreat/resupply) or FINITE|STRIP_WHEN_EMPTY (melee).
 // Round-robin over living on-foot non-animal, non-AA fighters that were given a finite budget, at most a few per
 // tick and at most one ped_ammo_get per fighter every ~2 s. On an estimate of 0:
-//   0 Melee    -> Kerosene strips the gun; hand the proven melee weapon (Baseball Bat) once via ped_give_weapon
-//                 (worker queue), pin Assault (KEROSENE_COMBAT_CHASE) and keep fighting the chosen target.
+//   0 Melee    -> Kerosene strips the gun; the worker gives the proven melee weapon (Baseball Bat, not equipped)
+//                 once via ped_give_weapon, then (once per fighter) re-gives and equips the T0 sidearm and sets the
+//                 budget on it with FINITE|STRIP so the sidearm runs out too; the UI pins Assault (CHASE) and
+//                 keeps the chosen target. A failed bat give is retried once on a later pass.
 //   1 Retreat  -> ped_go_to the faction's anchor and stop pursuit retargeting (retargetAll/pursuit skip it).
-//   2 Resupply -> retreat; once within 15 m of the anchor for 10 s, re-give the gun on the worker and set again.
-// Any non-OK read (BAD_HANDLE, or UNSUPPORTED = the ped is no longer tracked) is "unknown", never "empty".
+//   2 Resupply -> retreat; once within 15 m of the anchor for 10 s, a worker job re-gives the loadout and sets the
+//                 budget again. The worker posts its outcome; the UI clears the pending flag either way and
+//                 restarts the 10 s hold, so a resupply that leaves reads at 0/UNSUPPORTED is retried.
+// Any non-OK read (BAD_HANDLE, UNSUPPORTED = untracked, BAD_ARG = nothing in hand) is "unknown", never "empty".
 // A fighter that reads above 0 again clears its empty state (resupply landed, picked a weapon up).
 const int kAmmoChecksPerTick = 3;       // at most this many ped_ammo_get calls per tick (UI fiber, cheap)
 const double kAmmoRecheckS = 2.0;       // at most one check per fighter every 2 s
 const float kAmmoResupplyRange = 15.f;  // "within 15 m of the anchor"
 const double kAmmoResupplyHoldS = 10.0;
+const int kAmmoMeleeTries = 2;          // bat give: first try + one retry when the worker's give failed
 
 bool ammoFighterEligible(const Fighter& f) {
     if (!f.alive || f.despawned || f.animal || f.aaRole || f.inVehicle) return false;
@@ -1116,16 +1185,55 @@ void queueResupply(KeroHandle ped, int type) {
     it.kind = ARM_RESUPPLY;
     pushArmItem(it);
 }
-// Melee: one give of the proven melee weapon after Kerosene strips the empty gun.
-void queueMeleeGive(KeroHandle ped) {
+// Melee: give the proven melee weapon after Kerosene strips the empty gun; sidearm also re-gives, equips and tracks
+// the T0 sidearm on the same worker item (once per fighter: the caller passes false after the first time).
+void queueMeleeGive(KeroHandle ped, bool sidearm) {
     ArmItem it;
     it.h = ped;
+    it.type = sidearm ? 1 : 0;
     it.kind = ARM_MELEE;
     pushArmItem(it);
 }
 
+// UI fiber: drain the worker's melee/resupply outcomes into the fighters (clears pending flags, counts resupplies,
+// arms the one retry of a failed bat give). Called at the top of every ammoEmptyPass.
+void applyAmmoResults() {
+    std::vector<AmmoJobResult> results;
+    {
+        std::lock_guard<std::mutex> lock(g_ammoResultMutex);
+        results.swap(g_ammoJobResults);
+    }
+    for (const AmmoJobResult& r : results) {
+        Fighter* fp = nullptr;
+        for (Fighter& f : g_fighters)
+            if (sameHandle(f.h, r.h)) {
+                fp = &f;
+                break;
+            }
+        if (!fp || !fp->alive || fp->despawned) continue;
+        Fighter& f = *fp;
+        if (r.kind == ARM_MELEE) {
+            f.ammoMeleePending = false;
+            if (r.rc == KEROSENE_OK) {
+                f.ammoMeleeGiven = true;
+                f.ammoMeleeRetry = false;
+                f.ammoMeleeSidearm = true;  // the secondary re-arm ran; never give the sidearm again
+            } else if (!f.ammoMeleeGiven && f.ammoMeleeTries < kAmmoMeleeTries) {
+                f.ammoMeleeRetry = true;  // the bat give failed: retry once on a later pass (one log line)
+            }
+        } else if (r.kind == ARM_RESUPPLY) {
+            // H1: the attempt is over whether it worked or not. Clear pending so the fighter can be retried after
+            // another 10 s within 15 m of the anchor, even if the reads stay 0/UNSUPPORTED; restart the hold clock.
+            f.ammoResupplyPending = false;
+            f.ammoResupplyCounting = (r.rc == KEROSENE_OK);
+            f.ammoEmptyAt = g_elapsed;
+        }
+    }
+}
+
 void ammoEmptyPass() {
     if (!g_warActive || !g_warFiniteAmmo || !hasAmmoGet()) return;
+    applyAmmoResults();  // worker outcomes first: pending flags, resupply counts, melee retry
     const size_t n = g_fighters.size();
     if (n == 0) return;
     if (g_ammoCursor >= n) g_ammoCursor = 0;
@@ -1139,24 +1247,37 @@ void ammoEmptyPass() {
         ++checks;
         int32_t total = 0;
         const int32_t rc = g_api->ped_ammo_get(g_api->context, f.h, 0u, &total);
-        if (rc != KEROSENE_OK) continue;  // unknown (UNSUPPORTED = untracked/released) or gone: never treated as empty
-        if (total > 0) {
+        if (rc == KEROSENE_OK && total > 0) {
             // Rounds again (resupply landed, or picked a weapon up): clear the empty state quietly.
-            if (f.ammoResupplyPending) {
-                f.ammoResupplyPending = false;
+            if (f.ammoResupplyCounting) {
+                f.ammoResupplyCounting = false;
                 ++g_ammoResupplied;  // counted here, on the UI fiber, once the worker's refill is visible
             }
             if (f.ammoEmptyAction != -1) {
                 f.ammoEmptyAction = -1;
                 f.ammoEmptyAt = 0.0;
                 f.ammoMeleeGiven = false;
+                f.ammoMeleePending = false;
+                f.ammoMeleeRetry = false;
+                f.ammoMeleeTries = 0;
+            }
+            continue;
+        }
+        if (rc != KEROSENE_OK) {
+            // Unknown: UNSUPPORTED = untracked/released, BAD_ARG = nothing in hand. Never treated as empty. The one
+            // follow-up is the single retry of a failed melee bat give: the fighter may be holding fists by now.
+            if (f.ammoMeleeRetry && !f.ammoMeleePending && hasGiveWeapon() && warAmmoOn()) {
+                queueMeleeGive(f.h, !f.ammoMeleeSidearm);
+                f.ammoMeleePending = true;
+                f.ammoMeleeRetry = false;
+                ++f.ammoMeleeTries;
             }
             continue;
         }
         // ---- estimate at 0 rounds ----------------------------------------------------------------------
         const KeroVec3 home = g_anchor[f.faction];
         const float toAnchor = dist3(f.pos, home);
-        const int action = g_warAmmoEmpty;  // 0 melee, 1 retreat, 2 resupply
+        const int action = ammoEmptyMode();  // this war's snapshot: 0 melee, 1 retreat, 2 resupply
         if (f.ammoEmptyAction == -1) {
             f.ammoEmptyAction = action;
             f.ammoEmptyAt = g_elapsed;
@@ -1166,11 +1287,14 @@ void ammoEmptyPass() {
         }
         if (action == 0) {
             // Melee: the budget was set with FINITE|STRIP_WHEN_EMPTY, so Kerosene removes the empty gun's class at
-            // 0 and the ped falls back to fists. Hand it the proven melee weapon once (worker-only give); a stale
-            // Cover/Stand style can freeze an unarmed fighter, so pin this one to Assault (CHASE) and keep its target.
-            if (!f.ammoMeleeGiven && hasGiveWeapon()) {
-                queueMeleeGive(f.h);
-                f.ammoMeleeGiven = true;
+            // 0 and the ped falls back to its sidearm or fists. Hand it the proven melee weapon once (worker-only
+            // give; the worker also re-arms and tracks the sidearm once). A stale Cover/Stand style can freeze an
+            // unarmed fighter, so pin this one to Assault (CHASE) and keep its target.
+            if (!f.ammoMeleeGiven && !f.ammoMeleePending && !f.ammoMeleeRetry && f.ammoMeleeTries == 0 &&
+                hasGiveWeapon() && warAmmoOn()) {
+                queueMeleeGive(f.h, !f.ammoMeleeSidearm);
+                f.ammoMeleePending = true;
+                ++f.ammoMeleeTries;
             }
             g_api->ped_combat_style(g_api->context, f.h, KEROSENE_COMBAT_CHASE);
             const KeroHandle target = chooseTarget(f, g_havePlayer);
@@ -1180,9 +1304,11 @@ void ammoEmptyPass() {
         // Retreat and resupply both walk back to the faction's anchor.
         if (action == 2) {
             if (toAnchor <= kAmmoResupplyRange) {
-                if (g_elapsed - f.ammoEmptyAt >= kAmmoResupplyHoldS && !f.ammoResupplyPending) {
-                    queueResupply(f.h, f.type);  // re-give the gun, then set the finite budget again
-                    f.ammoResupplyPending = true;  // counted when the next read sees rounds; retried after 10 s
+                // H1: one resupply item in flight at a time; the worker's result clears pending and restarts the
+                // 10 s hold, so a resupply that failed or left the ped untracked is retried.
+                if (!f.ammoResupplyPending && g_elapsed - f.ammoEmptyAt >= kAmmoResupplyHoldS) {
+                    queueResupply(f.h, f.type);
+                    f.ammoResupplyPending = true;
                     f.ammoEmptyAt = g_elapsed;
                 }
             } else {
@@ -1206,12 +1332,12 @@ void armOrQueue(KeroHandle ped, int type) {
     if (!g_api) return;
     if (!g_escalation) {
         g_api->ped_arm_set(g_api->context, ped, 2);
-        if (ammoLive()) queueAmmoOnly(ped);  // ped_ammo_set is worker-only: cap weapon 0 in the arm job
+        if (warAmmoOn()) queueAmmoOnly(ped);  // ped_ammo_set is worker-only: cap weapon 0 in the arm job
         return;
     }
     if (!hasGiveWeapon()) {
         g_api->ped_arm_set(g_api->context, ped, armSetForTier(std::max(0, g_escTier.load())));
-        if (ammoLive()) queueAmmoOnly(ped);
+        if (warAmmoOn()) queueAmmoOnly(ped);
         return;
     }
     queueArm(ped, type);
@@ -1225,32 +1351,53 @@ struct ArmJobCtx {
 void armJob(void* user) {
     ArmJobCtx* ctx = static_cast<ArmJobCtx*>(user);
     if (!ctx) return;
-    if (g_live && (g_escalation && hasGiveWeapon() || ammoLive()))
+    if (g_live && (g_escalation && hasGiveWeapon() || warAmmoOn()))
         for (const ArmItem& it : ctx->items)
             if (handleValid(it.h)) {
                 if (it.kind == ARM_AMMO_ONLY) {
-                    if (ammoLive()) applyFiniteAmmo(it.h, ammoBudget());  // cap the rounds in hand, no re-give
+                    if (warAmmoOn()) applyFiniteAmmo(it.h, ammoBudget());  // cap the rounds in hand, no re-give
                 } else if (it.kind == ARM_MELEE) {
-                    // 0.5.5 melee: Kerosene stripped the empty gun; hand the proven melee weapon once. Called
-                    // directly, not via weaponGiveAttempt: a stale handle must not blacklist the bat for loadouts.
-                    if (ammoLive() && hasGiveWeapon()) {
-                        const int32_t rc = g_api->ped_give_weapon(g_api->context, it.h, kAmmoMeleeHash, 1, 1);
-                        if (rc != KEROSENE_OK)
-                            logf(KEROSENE_LOG_INFO, "ammo: melee weapon give failed rc %d (fighter keeps fists)",
-                                 int(rc));
+                    // 0.5.5 melee: Kerosene stripped the empty primary. Give the proven bat (not equipped: the game
+                    // falls back to the sidearm), then, once per fighter (type 1), re-give and equip the T0 sidearm
+                    // the loadout used and set this war's budget on it (FINITE|STRIP in Melee mode) so the sidearm
+                    // runs out too. Called directly, not via weaponGiveAttempt: a stale handle must not blacklist
+                    // the bat for loadouts. The outcome goes back to the UI fiber (counts / one retry on failure).
+                    int32_t rc = KEROSENE_ERROR;
+                    if (warAmmoOn() && hasGiveWeapon()) {
+                        rc = g_api->ped_give_weapon(g_api->context, it.h, kAmmoMeleeHash, 1, 0);
+                        if (rc != KEROSENE_OK) {
+                            if (ammoWarnDue(AMMO_WARN_MELEE))
+                                logf(KEROSENE_LOG_WARNING,
+                                     "ammo: melee weapon give failed rc %d (fighter keeps fists; retried once)",
+                                     int(rc));
+                        } else if (it.type) {
+                            const int sideSlot = pickWeaponIndex(kTierWeapons[0], 2);
+                            const int sideAmmo = std::max(10, ammoBudget() / 4);
+                            if (sideSlot >= 0 &&
+                                g_api->ped_give_weapon(g_api->context, it.h, kTierWeapons[0][sideSlot], sideAmmo,
+                                                       1) == KEROSENE_OK)
+                                applyFiniteAmmo(it.h, sideAmmo);  // weapon 0 = the sidearm just equipped
+                            else if (ammoWarnDue(AMMO_WARN_MELEE))
+                                logLine(KEROSENE_LOG_WARNING,
+                                        "ammo: melee sidearm re-give failed; the sidearm stays untracked");
+                        }
                     }
+                    postAmmoResult(it.h, ARM_MELEE, rc);
                 } else if (it.kind == ARM_RESUPPLY) {
-                    // 0.5.5 resupply: re-give the gun (ped_give_weapon), then set the finite budget again.
+                    // 0.5.5 resupply: re-give the gun first (the ped may hold nothing after a strip), then set the
+                    // finite budget again on the gun in hand. Escalation+ped_give_weapon: full loadout; otherwise
+                    // the engine loadout via ped_arm_set. Never sets weapon 0 on empty hands.
+                    int32_t rc = KEROSENE_OK;
                     if (g_escalation && hasGiveWeapon()) {
-                        giveWeaponsFor(it.h, it.type, ctx->tier);
+                        rc = giveWeaponsFor(it.h, it.type, ctx->tier);
                     } else {
-                        g_api->ped_arm_set(g_api->context, it.h,
-                                           g_escalation ? armSetForTier(ctx->tier) : 2);
-                        if (ammoLive()) applyFiniteAmmo(it.h, ammoBudget());
+                        g_api->ped_arm_set(g_api->context, it.h, g_escalation ? armSetForTier(ctx->tier) : 2);
+                        if (warAmmoOn()) rc = applyFiniteAmmo(it.h, ammoBudget());
                     }
+                    postAmmoResult(it.h, ARM_RESUPPLY, rc);
                 } else if (g_escalation && hasGiveWeapon()) {
                     giveWeaponsFor(it.h, it.type, ctx->tier);
-                } else if (ammoLive()) {
+                } else if (warAmmoOn()) {
                     applyFiniteAmmo(it.h, ammoBudget());  // escalation-off fallback: cap weapon 0
                 }
             }
@@ -1261,7 +1408,7 @@ void armJob(void* user) {
 // One worker job per tick, at most six peds each. Also pumps while only Finite Ammo needs the worker
 // (escalation off): queued items then just get applyFiniteAmmo instead of giveWeaponsFor.
 void pumpArmQueue() {
-    if (!(g_escalation && hasGiveWeapon() || ammoLive()) || g_armBusy.load() || !g_api) return;
+    if (!(g_escalation && hasGiveWeapon() || warAmmoOn()) || g_armBusy.load() || !g_api) return;
     ArmJobCtx* ctx = new ArmJobCtx;
     {
         std::lock_guard<std::mutex> lock(g_armMutex);
@@ -1275,10 +1422,15 @@ void pumpArmQueue() {
         return;
     }
     ctx->tier = std::max(0, g_escTier.load());
-    if (g_api->post_job(g_api->context, "Ped War: re-arm", armJob, ctx) == KEROSENE_OK)
-        g_armBusy = true;
-    else
+    if (g_api->post_job(g_api->context, "Ped War: re-arm", armJob, ctx) != KEROSENE_OK) {
+        // 0.5.5 review (H1): post_job failed (queue full). Put the popped items back at the front of the queue in
+        // their original order instead of dropping them; the next tick's pump tries again.
+        std::lock_guard<std::mutex> lock(g_armMutex);
+        g_armPending.insert(g_armPending.begin(), ctx->items.begin(), ctx->items.end());
         delete ctx;
+        return;
+    }
+    g_armBusy = true;
 }
 
 void saveItem(KeroItem item) {
@@ -2068,7 +2220,9 @@ void cleanupJob(void* user) {
     if (!ctx) return;
     const int n = int(ctx->fighters.size());
     // 0.5.5: peds that still exist get the game's default ammo back before despawn. ped_ammo_set is worker-only
-    // and this job is the worker fiber, so war stop, addon shutdown and zone reclaims all restore here.
+    // and this job is the worker fiber, so war stop, addon shutdown and zone reclaims all restore here. The
+    // untrack uses flags 0 (without FINITE) whatever the war snapshot was; f.ammoFinite was set from the snapshot
+    // when the fighter was pushed, so only fighters this war actually tracked are restored.
     for (const Fighter& f : ctx->fighters)
         if (f.ammoFinite && f.alive && !f.despawned) restoreGameAmmo(f.h);
     despawnBatch(ctx->fighters);
@@ -4278,7 +4432,7 @@ void aaArmJob(void* user) {
     for (const KeroHandle& h : ctx->peds) {
         if (!g_live || !g_api || !handleValid(h)) continue;
         bool ok = false;
-        const bool finite = ammoLive();
+        const bool finite = warAmmoOn();
         const int launcherAmmo = finite ? std::max(3, ammoBudget() / 12) : 20;
         if (hasGiveWeapon()) {
             for (int i = 0; i < int(sizeof(kAaLaunchers) / sizeof(kAaLaunchers[0])); ++i) {
@@ -4585,13 +4739,18 @@ void startWar() {
     g_catchUpTimer = 0.0;
     g_slotLogTimer = -1e9;
     g_warEscalation = g_escalation != 0;  // per-war snapshot for the summary
-    // 0.5.5 finite ammo: per-war snapshot (budget + empty behaviour are frozen for the war's duration).
+    // 0.5.5 finite ammo: per-war snapshot (on/off, budget and When Empty are frozen for the war's duration; every
+    // arm site and the empty pass read only g_warFiniteAmmo / g_warAmmoBudgetIdx / g_warAmmoEmpty).
     g_warFiniteAmmo = g_finiteAmmo != 0;
     g_warAmmoBudgetIdx = clampInt(g_ammoBudgetIdx, 0, 3);
     g_warAmmoEmpty = clampInt(g_ammoEmpty, 0, 2);
     g_ammoEmptyCount = 0;
     g_ammoResupplied = 0;
     g_ammoCursor = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_ammoResultMutex);
+        g_ammoJobResults.clear();  // stale worker outcomes from the last war
+    }
     if (g_warFiniteAmmo && !hasAmmoSet())
         logLine(KEROSENE_LOG_WARNING,
                 "ammo: Finite Ammo is on but this Kerosene has no ped_ammo_set; ammo stays infinite this war");
@@ -5863,7 +6022,7 @@ void recruitPass() {
             g_api->ped_combat_style(g_api->context, near[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, near[i], randomAccuracy());
             if (!(info.flags & KEROSENE_PEDFLAG_ARMED)) armOrQueue(near[i], faction < g_planCount ? g_plans[faction].type : FT_LAW);
-            else if (ammoLive()) queueAmmoOnly(near[i]);  // armed: cap the rounds in hand only, keep its weapons
+            else if (warAmmoOn()) queueAmmoOnly(near[i]);  // armed: cap the rounds in hand only, keep its weapons
         } else {
             // Limited fallback (no ped_adopt). Skip peds another addon appears to own: a side that is no longer the
             // ped's home group means someone else changed it. PLAYER and BODYGUARD were skipped above.
@@ -6203,8 +6362,9 @@ void KEROSENE_CALL onAllFactionsGender(void*, int32_t value) {
 void KEROSENE_CALL onAmbientRecruits(void*, int32_t value) { g_ambientRecruits = clampInt(value, 0, 24); }
 void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = clampInt(value, 50, 300); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
-// 0.5.5 finite ammo rows. Changing them mid-war takes effect for the next war (the war keeps its snapshot);
-// switching Finite Ammo off mid-war leaves this war's peds as they were already set until the war stops.
+// 0.5.5 finite ammo rows. 0.5.5 review (M2): the settings are frozen for a war (snapshot in startWar), so
+// changing Finite Ammo, Ammo per Fighter or When Empty mid-war takes effect next war; nothing in a running war
+// reads these live values.
 void KEROSENE_CALL onFiniteAmmo(void*, int32_t value) {
     g_finiteAmmo = value ? 1 : 0;
     if (g_finiteAmmo) {
@@ -6395,16 +6555,16 @@ void buildMenus() {
         // the budget/empty rows stay visible so the saved values survive a Kerosene without the ABI.
         if (hasAmmoSet())
             saveItem(g_api->add_toggle(ctx, g_combatMenu, "Finite Ammo",
-                                       "Every fighter gets a fixed ammo budget per war and runs out of it. Off by default.",
+                                       "Every fighter gets a fixed ammo budget per war and runs out of it. Off by default. Takes effect next war.",
                                        g_finiteAmmo, onFiniteAmmo, nullptr));
         else
             g_api->add_info(ctx, g_combatMenu, "Finite Ammo", "Needs Kerosene with ped_ammo_set (ABI 1.3).",
                             ammoInfoText, nullptr);
         saveItem(g_api->add_list(ctx, g_combatMenu, "Ammo per Fighter",
-                                 "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a quarter).",
+                                 "Rounds each fighter starts a war with (tier weapons use the same budget; explosive launchers a quarter). Takes effect next war.",
                                  kAmmoBudgetOptions, 4, g_ammoBudgetIdx, onAmmoBudget, nullptr));
         saveItem(g_api->add_list(ctx, g_combatMenu, "When Empty",
-                                 "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: fall back to the faction anchor. Resupply: walk to the anchor, re-arm and refill after 10 s within 15 m.",
+                                 "Melee: the empty gun is stripped and the fighter gets a bat. Retreat: fall back to the faction anchor. Resupply: walk to the anchor, re-arm and refill after 10 s within 15 m. Takes effect next war.",
                                  kAmmoEmptyOptions, 3, g_ammoEmpty, onAmmoEmpty, nullptr));
     }
 

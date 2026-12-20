@@ -17,10 +17,10 @@ unavailable).
   launcher budget/12, at least 3-10) and applies to every weapon-give and `ped_arm_set` arm site: spawned
   fighters, car/air/transport crews, recruits (adopted peds), AA gunners and escalation tier upgrades.
 - **When Empty**: Melee (budget set with `FINITE | STRIP_WHEN_EMPTY`; at 0 Kerosene strips the gun and the fighter
-  gets Baseball Bat `0x29E48687` once via `ped_give_weapon`, pinned to Assault), Retreat (`FINITE` only;
-  `ped_go_to` the faction anchor, skipped by retargeting, stalemate push and pursuit), or Resupply at anchor
-  (`FINITE` only; after 10 s within 15 m of the anchor a worker job re-gives the loadout and sets the budget
-  again). An empty fighter logs `ammo: fighter N empty (faction F) -> melee|retreat|resupply`; the 5 s telemetry
+  gets Baseball Bat `0x29E48687` once via `ped_give_weapon`, pinned to Assault; the T0 sidearm is re-given and
+  tracked once so it runs out too), Retreat (`FINITE` only; `ped_go_to` the faction anchor, skipped by
+  retargeting, stalemate push and pursuit), or Resupply at anchor (`FINITE` only; after 10 s within 15 m of the
+  anchor a worker job re-gives the loadout and sets the budget again). An empty fighter logs `ammo: fighter N empty (faction F) -> melee|retreat|resupply`; the 5 s telemetry
   adds `ammo empty N, resupplied M (budget B)` and the war-end summary `ammo: budget B rounds, empty N,
   resupplied M`. Polling is a round robin of at most 3 `ped_ammo_get` calls per tick and at most one per fighter
   every ~2 s; any non-OK read is unknown, never empty.
@@ -34,6 +34,30 @@ unavailable).
   police; `a_f_*` ambient females for locals). Car, air and boat crews are still spawned by category and are
   not sex-controlled. A spawn failure advances to the next model in the pool, and a model that fails twice is
   dropped for the session. Female-only factions only adopt female ambient recruits.
+
+### Fixed
+
+- Finite ammo review fixes:
+  - Resupply no longer gets stuck: the worker reports each melee/resupply item's outcome and the UI clears the
+    pending flag at the end of the attempt (success or failure), restarting the 10 s hold so a resupply that
+    failed or left the ped untracked is retried while the fighter is within 15 m of the anchor. Resupply re-gives
+    the loadout first (`ped_give_weapon`, or `ped_arm_set`) and never sets weapon 0 on empty hands. An arm-queue
+    item whose `post_job` fails is put back at the front of the queue instead of being dropped.
+  - Finite Ammo, Ammo per Fighter and When Empty are snapshotted at war start, and every arm site, the empty pass,
+    resupply and the melee queues read only the snapshot; changing them mid-war takes effect next war (stated in
+    the menu descriptions and README). `ammoBudget()` and `ammoSetFlags()` no longer fall back to the live
+    settings once the war ends, so the war-end summary reports the snapshot budget.
+  - Restores untrack peds without a weapon in hand (`ped_ammo_set(ctx, ped, 0, 0, 0)` untracks first and returns
+    OK per the Kerosene contract); the cleanup worker job restores only fighters this war tracked (`ammoFinite`
+    from the snapshot), always with flags 0.
+  - Melee: after the bat (given not equipped) the worker re-gives and equips the T0 sidearm once per fighter and
+    sets this war's budget on it (`FINITE | STRIP_WHEN_EMPTY`) so the sidearm also runs out; the bat itself is
+    never given a budget. A failed bat give is retried once on a later pass (one warning line).
+  - Ammo warnings are rate limited to at most one line per 10 s per reason (`ped_ammo_set` failure, nothing in
+    hand, untrack failure, melee give failure); a `KEROSENE_UNSUPPORTED` answer on a set is logged once per
+    session.
+  - README/CHANGELOG wording: Kerosene tracks one entry per ped (a new set replaces it) and its tracking cap
+    counts tracked peds, not entries.
 
 ### Notes
 
