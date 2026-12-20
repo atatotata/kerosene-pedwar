@@ -1,8 +1,13 @@
 # Ped War
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
-It is built against the **World API** branch of Kerosene (addon ABI 1.2) and lives under **Addons > Ped War**.
-Current version: **0.5.4**.
+It is built against Kerosene's **World API** `feat/ped-ammo` branch (addon ABI 1.3) and lives under
+**Addons > Ped War**.
+Current version: **0.5.5**.
+
+0.5.5 needs the Kerosene from `feat/ped-ammo` (ABI 1.3, same major 1). It still loads on older World API builds,
+but the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays
+infinite there.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -105,15 +110,14 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `feature/world-api`; the
-pinned commit is in `include/VENDORED.md` and the release workflow builds the
-bundled Kerosene from that exact commit.
+The current header comes from `atatotata/Kerosene` `feat/ped-ammo` @ `eac980b`
+(`eac980bff65bac531e783026aca3934bb93367e5`): ABI 1.3 with the ped-ammo calls `ped_ammo_get` / `ped_ammo_set`,
+`KEROSENE_UNSUPPORTED = 10`, `KEROSENE_AMMO_FINITE` and `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, copied byte-for-byte
+from that branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled
+Kerosene from that exact commit.
 
-**Re-pin TODO (0.5.5-dev):** the ABI 1.3 ped-ammo block (`ped_ammo_get`, `ped_ammo_set`,
-`KEROSENE_AMMO_FINITE`, `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, `KEROSENE_UNSUPPORTED = 10`) was appended to
-`include\kerosene_addon.h` by hand from the Kerosene ammo lane's contract. `VENDORED.md` still names the old
-commit; re-pin the header from the Kerosene checkout with `tools\vendor-header.ps1 -From <kerosene>\include`
-once that lane lands, so `VENDORED.md` matches the real commit again.
+0.5.5 needs the Kerosene from `feat/ped-ammo` (ABI 1.3, same major 1). It loads on older World API builds, but
+there the Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays infinite.
 
 To build and package a release locally, run `tools\package.ps1`. It builds and
 writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
@@ -511,7 +515,7 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   gunners were assigned and it was destroyed, `lost (destroyed)` otherwise, low-altitude removals separately),
   a rappel line, and the 5 s status line above. AA crew changes log `aa: faction f assigns k gunners vs air N`
   only when the set of gunners changes; `air N left the AA range` logs once per loss of target.
-- Finite ammo (0.5.5-dev): `pedwar: ammo: finite, budget B rounds per fighter, when empty: melee|retreat|resupply`
+- Finite ammo (0.5.5): `pedwar: ammo: finite, budget B rounds per fighter, when empty: melee|retreat|resupply`
   at war start (or one `pedwar: ammo: Finite Ammo is on but this Kerosene has no ped_ammo_set; ammo stays infinite
   this war` line when the API is missing); `pedwar: ammo: fighter N empty (faction F) -> melee|retreat|resupply`
   once per empty episode; a `pedwar: ammo: ped_ammo_set(FINITE|FINITE|STRIP, B rounds) failed rc R` warning on a

@@ -3,9 +3,10 @@
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
-Kerosene World API (addon ABI 1.2).
+Kerosene World API (addon ABI 1.3; runs on older World API builds too, where the Finite Ammo rows show as
+unavailable).
 
-## [Unreleased] - 0.5.5
+## [0.5.5] - 2026-12-20
 
 ### Added
 
@@ -36,10 +37,13 @@ Kerosene World API (addon ABI 1.2).
 
 ### Notes
 
-- `include/kerosene_addon.h` carries the ABI 1.3 ped-ammo fields (`ped_ammo_get`, `ped_ammo_set`,
-  `KEROSENE_AMMO_FINITE`, `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, `KEROSENE_UNSUPPORTED = 10`) appended by hand from the
-  Kerosene ammo lane's contract. TODO: re-pin the header from the Kerosene checkout (`tools\vendor-header.ps1`)
-  and update `include/VENDORED.md` once that lane lands.
+- Needs the Kerosene from `feat/ped-ammo` (addon ABI 1.3, same major 1): Ped War still loads on older World API
+  builds, but the Finite Ammo / Ammo per Fighter / When Empty rows show as unavailable (the info row `Needs
+  Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays infinite.
+- Re-vendored `include/kerosene_addon.h` from `atatotata/Kerosene` `feat/ped-ammo` @ `eac980b`
+  (`eac980bff65bac531e783026aca3934bb93367e5`), byte-identical, carrying the ABI 1.3 ped-ammo calls
+  `ped_ammo_get` / `ped_ammo_set`, `KEROSENE_UNSUPPORTED = 10`, `KEROSENE_AMMO_FINITE` and
+  `KEROSENE_AMMO_STRIP_WHEN_EMPTY`; `include/VENDORED.md` updated (2026-12-20).
 
 ## [0.5.4] - 2026-12-16
 

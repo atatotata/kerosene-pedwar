@@ -3,11 +3,13 @@
     Build PedWar.asi and package the release zips.
 
 .DESCRIPTION
-    Runs build.bat, reads the version string out of src\pedwar.cpp, and writes
-        dist\PedWar-<version>.zip
+    Runs build.bat, reads the version string out of src\pedwar.cpp (0.5.5 for
+    this release), and writes
+        dist\PedWar-<version>.zip            (PedWar-0.5.5.zip)
             PedWar.asi, README.md, INSTALL.txt, LICENSE
     and, when -KeroseneDir is given, also
         dist\PedWar-<version>-with-Kerosene-WorldAPI.zip
+                                             (PedWar-0.5.5-with-Kerosene-WorldAPI.zip)
             the same files plus Kerosene.asi, Kerosene\ (its data folder) and
             LICENSE-Kerosene.
 
@@ -19,7 +21,7 @@
     Skip the Ped War build and package whatever PedWar.asi is already present.
 
 .PARAMETER KeroseneDir
-    Path to a built Kerosene checkout (the feature/world-api branch). Its
+    Path to a built Kerosene checkout (the feat/ped-ammo branch). Its
     build\Kerosene.asi, data\ folder and LICENSE are bundled into the
     with-Kerosene zip. Omit it to make only the addon-only zip.
 #>
