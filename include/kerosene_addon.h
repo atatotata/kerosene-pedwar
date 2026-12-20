@@ -548,12 +548,16 @@ typedef struct KeroseneApiV1 {
      * KEROSENE_BAD_HANDLE (not yours / dead), KEROSENE_UNSUPPORTED when the ped or weapon isn't tracked, KEROSENE_BAD_ARG
      * for a null out_total or `weapon` 0 with nothing in hand. UI or worker. */
     int32_t(KEROSENE_CALL* ped_ammo_get)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t* out_total);
-    /* Starts (or resets) the finite-ammo estimate for an owned ped's `weapon` (0 = the weapon in hand at the time of the
-     * call): `total` rounds, counted down from the shots Kerosene sees the ped fire (an estimate). With
+    /* Starts (or resets) the finite-ammo estimate for an owned ped: `total` rounds for `weapon` (0 = the weapon in
+     * hand at the time of the call), counted down from the shots Kerosene sees the ped fire (an estimate). One entry
+     * per ped: a new set for the same ped replaces the earlier one, whatever weapon it counted. With
      * KEROSENE_AMMO_FINITE the ped stops getting an infinite clip; with KEROSENE_AMMO_STRIP_WHEN_EMPTY its carry class
-     * for that weapon is removed once the estimate reaches 0 (it falls back to its other weapons, or to melee). Without
-     * KEROSENE_AMMO_FINITE the ped is untracked and the game is left alone. Call again to resupply. Returns KEROSENE_OK,
-     * KEROSENE_LIMIT when the tracking cap is reached, KEROSENE_WRONG_FIBER from the UI fiber. Worker only. */
+     * for that weapon is removed once the estimate reaches 0 (it falls back to its other weapons, or to melee), and a
+     * set for that same gun does not refill the spent entry. Without KEROSENE_AMMO_FINITE the ped is untracked (a
+     * weapon is not needed) and the game is left alone: call that, give the gun again, then set again to resupply.
+     * Returns KEROSENE_OK,
+     * KEROSENE_LIMIT when this addon already tracks 64 peds (nothing is changed), KEROSENE_WRONG_FIBER from the UI
+     * fiber. Worker only. */
     int32_t(KEROSENE_CALL* ped_ammo_set)(void* ctx, KeroHandle ped, uint32_t weapon, int32_t total, uint32_t flags);
 } KeroseneApiV1;
 
