@@ -54,6 +54,10 @@ int g_duration = 180;      // seconds, 60..600
 int g_formation = 0;       // 0 gangs, 1 gangs vs police, 2 random
 int g_factionCount = 2;    // 2..4
 int g_useLocals = 0;       // local (ambient) models for gang factions
+// Per-faction gender (unreleased lane): 0 Mixed, 1 Female only, 2 Male only. Slot N applies to faction N
+// whatever type buildPlans() assigns it; animals (FT_ANIMAL) ignore it.
+int g_factionGender[kMaxFactions] = {0, 0, 0, 0};
+int g_allFactionsGender = 0;  // 0 Mixed, 1 Female only, 2 Male only; switching it sets all four slots
 int g_includeAnimals = 0;  // an extra hostile animal pack
 int g_combatStyle = 0;     // 0 assault, 1 stand, 2 cover
 int g_waves = 0;           // reinforcement waves on/off
@@ -146,9 +150,37 @@ constexpr int kGangSetCount = int(sizeof(kGangSets) / sizeof(kGangSets[0]));
 const char* const kPoliceModels[] = {"s_m_x_aa_armoredswat_00", "s_m_x_aa_lightarmoredswat_00",
                                      "s_m_x_kc_policeambient_00", "s_m_x_bv_policeambient_00",
                                      "s_m_x_lc_policeambient_00", "s_f_x_vb_policeambient_00"};
+// Female-only law pool (unreleased lane): the existing vb entry plus the other *_policeambient_00 variants
+// from peds.txt "Police & Law". No s_f_*_swat exists in the catalogue, so female SWAT crew is not offered.
+const char* const kPoliceFemaleModels[] = {"s_f_x_vb_policeambient_00", "s_f_x_kc_policeambient_00",
+                                           "s_f_x_bv_policeambient_00", "s_f_x_lc_policeambient_00",
+                                           "s_f_x_ca_policeambient_00", "s_f_x_ha_policeambient_00",
+                                           "s_f_x_lx_policeambient_00", "s_f_x_mc_policeambient_00",
+                                           "s_f_x_pg_policeambient_00", "s_f_x_wb_policeambient_00"};
+constexpr int kPoliceFemaleCount = int(sizeof(kPoliceFemaleModels) / sizeof(kPoliceFemaleModels[0]));
 const char* const kLocalModels[] = {"a_m_m_myways_00", "a_m_o_aa_genpopcuban_mixed_mixed_mid_00",
                                     "a_m_o_aa_genpopretireecasual_mixed_mixed_mid_00",
                                     "a_m_m_aa_touristhigh_mixed_mixed_high_00"};
+// Female-only locals pool (unreleased lane): the a_f_* twins of the four kLocalModels entries (peds.txt
+// "Ambient Female"), plus two more general-population a_f_* for variety when a war has several local factions.
+const char* const kLocalFemaleModels[] = {"a_f_m_aa_touristhigh_mixed_mixed_high_00",
+                                          "a_f_o_aa_genpopcuban_mixed_mixed_mid_00",
+                                          "a_f_o_aa_genpopretireecasual_mixed_mixed_mid_00",
+                                          "a_f_m_aa_corporate_formal_mixed_high_00",
+                                          "a_f_x_aa_genpop_casual_mixed_mid_00",
+                                          "a_f_x_aa_genpoppatriots_casual_mixed_mid_00"};
+constexpr int kLocalFemaleCount = int(sizeof(kLocalFemaleModels) / sizeof(kLocalFemaleModels[0]));
+// Male-only locals pool (unreleased lane): the male half of the mixed kLocalModels set.
+const char* const kLocalMaleModels[] = {"a_m_m_myways_00", "a_m_m_aa_touristhigh_mixed_mixed_high_00"};
+constexpr int kLocalMaleCount = int(sizeof(kLocalMaleModels) / sizeof(kLocalMaleModels[0]));
+// Female-only gang pools (unreleased lane): each gang flavour in kGangSets already ships one g_f_m_* model in
+// its mixed set (see the k* arrays above); Italian Mafia has none in peds.txt, so it falls back to the generic
+// female gang set kGenericFemaleGangs (the other flavours' g_f_m_* models). g_f_m_fap_02 is included there too.
+// Male-only gang pools are simply the mixed sets minus their g_f_m_* entry (see filterModels below).
+const char* const kGenericFemaleGangs[] = {"g_f_m_cashcity_00", "g_f_m_finalchapter_00", "g_f_m_guardia_00",
+                                           "g_f_m_kingfishers_00", "g_f_m_koltandassoc_00", "g_f_m_m7mara_00",
+                                           "g_f_m_polillanegra_00", "g_f_m_san4san_00", "g_f_m_fap_02"};
+constexpr int kGenericFemaleGangCount = int(sizeof(kGenericFemaleGangs) / sizeof(kGenericFemaleGangs[0]));
 constexpr int kLocalModelCount = int(sizeof(kLocalModels) / sizeof(kLocalModels[0]));
 // Per-faction model pools for "Use locals": each local faction gets a distinct subset of the ambient models,
 // with its own gang set mixed in if there are fewer local models than factions. Sized for locals + a full set.
@@ -169,6 +201,7 @@ struct FactionPlan {
     const char* const* models = nullptr;
     int modelCount = 0;
     int count = 0;
+    int gender = 0;  // 0 Mixed, 1 Female only, 2 Male only (animals: always 0)
 };
 FactionPlan g_plans[kMaxFactions];
 int g_planCount = 0;
@@ -256,6 +289,19 @@ std::atomic<unsigned> g_spawnSerial{0};
 // Monotonic across wars: every placement query gets a fresh seed/jitter even in the second war's late waves.
 std::atomic<unsigned> g_spawnQuerySerial{0};
 int g_stackedSpawns = 0;
+// Female-only lane: models whose spawn_ped_placed failed twice this session are never tried again. The memo
+// survives war restarts (like the weapon-hash blacklist) and is cleared on addon reload (addonInit).
+struct ModelFail {
+    const char* name = nullptr;
+    int fails = 0;
+};
+constexpr int kModelFailMax = 32;
+ModelFail g_modelFails[kModelFailMax];
+int g_modelFailUsed = 0;
+int g_modelBlacklisted = 0;
+bool g_modelFailSummaryLogged = false;
+bool g_genderWarnLogged[kMaxFactions] = {false, false, false, false};  // "no usable female/male model" (per faction, per session)
+std::mutex g_modelFailMutex;
 bool g_styleDirty = false;
 KeroHandle g_player = KEROSENE_HANDLE_NONE;
 bool g_havePlayer = false;
@@ -269,6 +315,7 @@ int g_recruitsLaw = 0, g_recruitsGang = 0;
 std::vector<KeroHandle> g_recruitAdoptedHandles;
 double g_recruitTimer = 0.0, g_recruitLogTimer = -1e9;
 bool g_recruitBudgetLogged = false, g_recruitLimitedLogged = false, g_recruitScanLogged = false;
+bool g_recruitSexLogged[kMaxFactions] = {false, false, false, false};  // pw-female: "skipping other-sex peds"
 int g_recruitSerial = 0;          // 0.5.3: consistent recruit numbering in log lines
 int g_catchUpCount = 0;           // 0.5.3: follow-mode catch-up orders since the last telemetry line
 double g_catchUpTimer = 0.0;
@@ -1322,6 +1369,69 @@ bool areEnemies(int a, int b) {
 }
 
 // ---- factions -----------------------------------------------------------------------------------
+// Female-only / Male-only per-faction model selection (unreleased lane: pw-female). Sex is read off the model
+// name: female models carry "_f_" (a_f_*, g_f_*, s_f_*); everything else in the mixed sets is male. Italian
+// Mafia has no g_f_m_italian_mafia_* in the catalogue, so a female-only Italian faction draws from the generic
+// female gang set instead. After filtering, a plan whose pool is empty warns once per faction per session and
+// falls back to the mixed set (spawn_one's retry loop still guards a pool that fails at runtime).
+bool isFemaleModelName(const char* name) {
+    return name && std::strstr(name, "_f_") != nullptr;
+}
+
+const char* genderName(int gender) {
+    switch (gender) {
+        case 1: return "female only";
+        case 2: return "male only";
+        default: return "mixed";
+    }
+}
+
+// The scratch pool fillPlan/buildLocalPool write the filtered models into (per faction slot). Rebuilt every
+// buildPlans(), so the fallback in buildLocalPool keeps referring to the plan it actually filled.
+constexpr int kGenderPoolMax = 12;
+const char* g_genderPool[kMaxFactions][kGenderPoolMax];
+
+// Copy `src`[0..count) into dst[0..cap), keeping only the requested sex (gender 0 keeps all). A gang sheet
+// passed with gender 1 but no female entry falls back to the generic female gang set. Returns the count kept.
+int filterModels(const char* const* src, int count, int gender, const char** dst, int cap) {
+    int n = 0;
+    for (int i = 0; i < count && n < cap; ++i) {
+        const bool female = isFemaleModelName(src[i]);
+        if (gender == 1 && !female) continue;
+        if (gender == 2 && female) continue;
+        dst[n++] = src[i];
+    }
+    if (gender == 1 && n == 0 && count > 0 && src[0] && src[0][0] == 'g') {
+        // A gang set with no female member (Italian Mafia): borrow the generic female gang models.
+        for (int i = 0; i < kGenericFemaleGangCount && n < cap; ++i) dst[n++] = kGenericFemaleGangs[i];
+    }
+    return n;
+}
+
+// Apply one faction slot's gender setting to its plan (animals ignore it). Falls back to the mixed set with a
+// one-time warning when the filtered pool is empty.
+void applyGenderToPlan(FactionPlan& p, int index) {
+    p.gender = 0;
+    if (index < 0 || index >= kMaxFactions) return;
+    const int gender = g_factionGender[index];
+    if (gender == 0 || p.type == FT_ANIMAL) return;
+    const char* const* src = p.models;
+    const int srcCount = p.modelCount;
+    if (!src || srcCount <= 0) return;
+    const int n = filterModels(src, srcCount, gender, g_genderPool[index], kGenderPoolMax);
+    if (n <= 0) {
+        if (!g_genderWarnLogged[index]) {
+            g_genderWarnLogged[index] = true;
+            logf(KEROSENE_LOG_WARNING, "faction %d: no usable %s model for %s; falling back to mixed", index,
+                 genderName(gender), p.label);
+        }
+        return;
+    }
+    p.models = g_genderPool[index];
+    p.modelCount = n;
+    p.gender = gender;
+}
+
 void fillPlan(FactionPlan& p, int type, int index, int gangStart) {
     p.type = type;
     // Gangs vs Police is a two-camp war: one police faction (the last index) against every gang, so all gangs
@@ -1350,19 +1460,34 @@ void fillPlan(FactionPlan& p, int type, int index, int gangStart) {
 void buildLocalPool(int index, int localIndex, int localTotal, int gangStart) {
     // Each local faction takes a distinct slice of the ambient models; if there are fewer models than factions,
     // append that faction's gang set so no two factions end up with the same pool.
-    const int subset = std::max(1, kLocalModelCount / std::max(1, localTotal));
+    // A female-only / male-only faction draws from its sex-specific slice (pw-female lane).
+    const int gender = g_factionGender[index];
+    const char* const* source = kLocalModels;
+    int sourceCount = kLocalModelCount;
+    int poolCap = kLocalPoolMax;
+    if (gender == 1) {
+        source = kLocalFemaleModels;
+        sourceCount = kLocalFemaleCount;
+    } else if (gender == 2) {
+        source = kLocalMaleModels;
+        sourceCount = kLocalMaleCount;
+    }
+    const int subset = std::max(1, sourceCount / std::max(1, localTotal));
     int n = 0;
-    for (int m = 0; m < subset && n < kLocalPoolMax; ++m) {
-        const int model = (localIndex * subset + m) % kLocalModelCount;
+    for (int m = 0; m < subset && n < poolCap; ++m) {
+        const int model = (localIndex * subset + m) % sourceCount;
         bool dup = false;
         for (int k = 0; k < n; ++k)
-            if (g_localPool[index][k] == kLocalModels[model]) dup = true;
-        if (!dup) g_localPool[index][n++] = kLocalModels[model];
+            if (g_localPool[index][k] == source[model]) dup = true;
+        if (!dup) g_localPool[index][n++] = source[model];
     }
-    if (kLocalModelCount < localTotal) {
+    if (sourceCount < localTotal) {
         const ModelSet& fallback = kGangSets[(gangStart + index) % kGangSetCount];
-        for (int m = 0; m < fallback.count && n < kLocalPoolMax; ++m)
-            g_localPool[index][n++] = fallback.models[m];
+        // Filter the gang fallback by sex too, so a female-only locals faction never gains male g_m_* models.
+        const int before = n;
+        n += filterModels(fallback.models, fallback.count, gender, g_localPool[index] + before,
+                          kLocalPoolMax - before);
+        (void)before;
     }
     g_plans[index].models = g_localPool[index];
     g_plans[index].modelCount = n;
@@ -1394,7 +1519,11 @@ void buildPlans() {
         if (types[i] == FT_LOCAL) {
             buildLocalPool(i, localIndex, localTotal, gangStart);
             ++localIndex;
+            // buildLocalPool already sliced by this faction's gender; nothing else to apply.
+            continue;
         }
+        // Slot i's gender setting filters gang/law pools down to the requested sex (animals ignore it).
+        applyGenderToPlan(g_plans[i], i);
     }
     fillPlan(g_animalPlan, FT_ANIMAL, kAnimalFaction, gangStart);
 }
@@ -1501,71 +1630,129 @@ void noteCoverStyleHint() {
     logLine(KEROSENE_LOG_INFO, "spawn near cover on with Assault style; Cover style makes use of it");
 }
 
+// ---- spawn failure memo (pw-female lane) ----------------------------------------------------------
+// A model whose spawn_ped_placed fails twice this session is dropped from consideration: spawnOne advances to
+// the next model in the plan instead of failing the fighter. The memo is session-scoped because addons get
+// reloaded when Kerosene reloads, and it is shared by every faction pool because the model name is the key.
+bool modelBlacklisted(const char* name) {
+    if (!name) return false;
+    std::lock_guard<std::mutex> lock(g_modelFailMutex);
+    for (int i = 0; i < g_modelFailUsed; ++i)
+        if (g_modelFails[i].name && std::strcmp(g_modelFails[i].name, name) == 0) return g_modelFails[i].fails >= 2;
+    return false;
+}
+
+// Record one more spawn failure for `name`. The second failure blacklists it for the session; once any
+// model is blacklisted, one summary line names the count (never the excluded names the player didn't ask
+// about). The `g_modelFailSummaryLogged` flag is reset in addonInit so a reload re-arms the summary.
+void noteModelBlacklisted(const char* name) {
+    if (!name) return;
+    std::lock_guard<std::mutex> lock(g_modelFailMutex);
+    int entry = -1;
+    for (int i = 0; i < g_modelFailUsed; ++i)
+        if (g_modelFails[i].name && std::strcmp(g_modelFails[i].name, name) == 0) entry = i;
+    bool newlyBlacklisted = false;
+    if (entry >= 0) {
+        if (g_modelFails[entry].fails < 2) ++g_modelFails[entry].fails;
+        newlyBlacklisted = g_modelFails[entry].fails >= 2;
+    } else if (g_modelFailUsed < kModelFailMax) {
+        g_modelFails[g_modelFailUsed].name = name;
+        g_modelFails[g_modelFailUsed].fails = 1;
+        ++g_modelFailUsed;
+    }
+    if (newlyBlacklisted && !g_modelFailSummaryLogged) {
+        g_modelFailSummaryLogged = true;
+        int count = 0;
+        for (int i = 0; i < g_modelFailUsed; ++i)
+            if (g_modelFails[i].fails >= 2) ++count;
+        g_modelBlacklisted = count;
+        logf(KEROSENE_LOG_WARNING, "spawn model blacklist: %d model(s) failed twice and will not be retried this session",
+             count);
+    }
+}
+
 // Spawns one fighter on the worker fiber. Returns a KEROSENE_* code: KEROSENE_LIMIT is the world-ped cap,
 // which callers must treat as "stop this wave", not "retry".
 // allowCover = false for wave/relocate spawns: PREFER_COVER collects six candidates and spends placement probes,
 // which is what made large-radius reinforcement waves hit Kerosene's 0.8 s spawn budget (0.5.3).
+// On a spawn failure the next model in the plan is tried (starting at modelIndex), up to the whole pool; a
+// model that fails twice this session is skipped from then on (pw-female lane). A gender-restricted plan
+// whose every model is blacklisted returns KEROSENE_ERROR and the caller stops the wave (logged once there).
 int32_t spawnOne(const FactionPlan& plan, int modelIndex, int faction, const KeroVec3& anchor, float minRadius,
                  float maxRadius, const KeroVec3 anchors[kMaxFactions], unsigned epoch, bool allowCover,
                  std::vector<Fighter>& out) {
     if (!g_live || !plan.models || plan.modelCount <= 0) return KEROSENE_BAD_ARG;
-    const char* name = plan.models[modelIndex % plan.modelCount];
-    // Fresh across wars and waves: the counter never resets, so war 2's late waves cannot replay war 1's seeds.
-    const unsigned serial = g_spawnQuerySerial.fetch_add(1);
     (void)epoch;  // seed now comes from the monotonic query serial instead
-    // Golden-angle pre-jitter: two peds never send an identical query centre to the placement helper.
-    const float jitterAngle = float(serial) * 2.39996323f;
-    const float jitterRadius = 3.f + float((serial * 2654435761u) % 5001u) / 1000.f;  // 3-8 m
-    KeroSpawnQuery q{};
-    q.size = sizeof q;
-    q.mode = KEROSENE_SPAWN_FOOT;
-    q.flags = KEROSENE_SPAWN_AVOID_ROAD | KEROSENE_SPAWN_AVOID_ROOF | KEROSENE_SPAWN_USE_PLACEMENT;
-    q.centre = anchor;
-    q.centre.x += std::cos(jitterAngle) * jitterRadius;
-    q.centre.y += std::sin(jitterAngle) * jitterRadius;
-    q.min_radius = minRadius;
-    q.max_radius = maxRadius;
-    q.enemy = KEROSENE_HANDLE_NONE;
-    setSpawnHints(q, serial * 2654435761u);
-    if (allowCover && coverActive()) {
-        const int enemy = nearestEnemyFaction(faction, anchor, anchors);
-        if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
-    }
-    KeroHandle h = KEROSENE_HANDLE_NONE;
-    const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
-    if (rc != KEROSENE_OK || !handleValid(h)) return rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
-    if (plan.type != FT_ANIMAL) armSpawnedFighter(h, plan.type);
-    Fighter f{};
-    f.h = h;
-    f.faction = faction;
-    f.type = plan.type;
-    f.animal = plan.type == FT_ANIMAL;
-    f.alive = true;
-    f.configured = false;
-    f.accuracy = randomAccuracy();
-    f.hp = 100.f;
-    // Read the real position: the query is a request, placement decides where the ped actually stands.
-    KeroPedInfoV1 info{};
-    info.size = sizeof info;
-    f.pos = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
-    // Addon-side separation telemetry, independent of any engine-side min_separation support.
-    {
-        std::lock_guard<std::mutex> lock(g_spawnPosMutex);
-        for (size_t i = 0; i < g_usedSpawnPositions.size(); ++i) {
-            if (i < g_usedSpawnAlive.size() && !g_usedSpawnAlive[i]) continue;  // that ped is dead: the spot is free
-            if (dist3(f.pos, g_usedSpawnPositions[i]) < 1.5f) {
-                ++g_stackedSpawns;
-                logf(KEROSENE_LOG_WARNING, "stacked spawn %d: faction %d within 1.5 m of a living ped",
-                     g_stackedSpawns, faction);
-                break;
-            }
+    const int count = plan.modelCount;
+    int32_t lastRc = KEROSENE_ERROR;
+    for (int attempt = 0; attempt < count; ++attempt) {
+        const int slot = (modelIndex + attempt) % count;
+        const char* name = plan.models[slot];
+        if (modelBlacklisted(name)) continue;
+        // Fresh across wars and waves: the counter never resets, so war 2's late waves cannot replay war 1's seeds.
+        const unsigned serial = g_spawnQuerySerial.fetch_add(1);
+        // Golden-angle pre-jitter: two peds never send an identical query centre to the placement helper.
+        const float jitterAngle = float(serial) * 2.39996323f;
+        const float jitterRadius = 3.f + float((serial * 2654435761u) % 5001u) / 1000.f;  // 3-8 m
+        KeroSpawnQuery q{};
+        q.size = sizeof q;
+        q.mode = KEROSENE_SPAWN_FOOT;
+        q.flags = KEROSENE_SPAWN_AVOID_ROAD | KEROSENE_SPAWN_AVOID_ROOF | KEROSENE_SPAWN_USE_PLACEMENT;
+        q.centre = anchor;
+        q.centre.x += std::cos(jitterAngle) * jitterRadius;
+        q.centre.y += std::sin(jitterAngle) * jitterRadius;
+        q.min_radius = minRadius;
+        q.max_radius = maxRadius;
+        q.enemy = KEROSENE_HANDLE_NONE;
+        setSpawnHints(q, serial * 2654435761u);
+        if (allowCover && coverActive()) {
+            const int enemy = nearestEnemyFaction(faction, anchor, anchors);
+            if (enemy >= 0) setSpawnCoverHint(q, true, anchors[enemy]);
         }
-        g_usedSpawnPositions.push_back(f.pos);
-        g_usedSpawnAlive.push_back(1);
-        f.spawnPosIndex = int(g_usedSpawnPositions.size()) - 1;
+        KeroHandle h = KEROSENE_HANDLE_NONE;
+        const int32_t rc = g_api->spawn_ped_placed(g_api->context, modelKey(name), &q, rndAngle(), &h);
+        if (rc == KEROSENE_LIMIT) return rc;  // the cap is not a model problem: stop the wave, do not retry
+        if (rc != KEROSENE_OK || !handleValid(h)) {
+            lastRc = rc != KEROSENE_OK ? rc : KEROSENE_ERROR;
+            if (handleValid(h)) g_api->despawn(g_api->context, h);
+            noteModelBlacklisted(name);
+            continue;
+        }
+        // Spawned: fall through to the fighter setup below with `name`, `q` and `h` in scope.
+        if (plan.type != FT_ANIMAL) armSpawnedFighter(h, plan.type);
+        Fighter f{};
+        f.h = h;
+        f.faction = faction;
+        f.type = plan.type;
+        f.animal = plan.type == FT_ANIMAL;
+        f.alive = true;
+        f.configured = false;
+        f.accuracy = randomAccuracy();
+        f.hp = 100.f;
+        // Read the real position: the query is a request, placement decides where the ped actually stands.
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        f.pos = (g_api->ped_info(g_api->context, h, &info) == KEROSENE_OK) ? info.pos : q.centre;
+        // Addon-side separation telemetry, independent of any engine-side min_separation support.
+        {
+            std::lock_guard<std::mutex> lock(g_spawnPosMutex);
+            for (size_t i = 0; i < g_usedSpawnPositions.size(); ++i) {
+                if (i < g_usedSpawnAlive.size() && !g_usedSpawnAlive[i]) continue;  // that ped is dead: the spot is free
+                if (dist3(f.pos, g_usedSpawnPositions[i]) < 1.5f) {
+                    ++g_stackedSpawns;
+                    logf(KEROSENE_LOG_WARNING, "stacked spawn %d: faction %d within 1.5 m of a living ped",
+                         g_stackedSpawns, faction);
+                    break;
+                }
+            }
+            g_usedSpawnPositions.push_back(f.pos);
+            g_usedSpawnAlive.push_back(1);
+            f.spawnPosIndex = int(g_usedSpawnPositions.size()) - 1;
+        }
+        out.push_back(f);
+        return KEROSENE_OK;
     }
-    out.push_back(f);
-    return KEROSENE_OK;
+    return lastRc;
 }
 
 // Per-batch placement telemetry: how many of each faction landed, at what anchor distance and how wide a spread.
@@ -4392,6 +4579,7 @@ void startWar() {
     g_recruitBudgetLogged = false;
     g_recruitLimitedLogged = false;
     g_recruitScanLogged = false;
+    for (int i = 0; i < kMaxFactions; ++i) g_recruitSexLogged[i] = false;  // pw-female: per-war wrong-sex notes
     g_recruitSerial = 0;
     g_catchUpCount = 0;
     g_catchUpTimer = 0.0;
@@ -4555,6 +4743,10 @@ void startWar() {
             std::strncat(models, g_plans[i].models[k], sizeof models - std::strlen(models) - 1);
         }
         logf(KEROSENE_LOG_INFO, "faction %d: %s, %d peds, models %s", i, g_plans[i].label, g_plans[i].count, models);
+        // pw-female lane: state the sex restriction next to the model list ("female only (M models)").
+        if (g_plans[i].gender != 0)
+            logf(KEROSENE_LOG_INFO, "faction %d: %s (%d models)", i, genderName(g_plans[i].gender),
+                 g_plans[i].modelCount);
     }
     if (g_animalCount > 0) logf(KEROSENE_LOG_INFO, "animals: %d peds, models %s", g_animalCount, kAnimalModels[0]);
     StartCtx* ctx = new StartCtx;
@@ -5470,6 +5662,29 @@ bool isGangModel(uint64_t model) {
     return false;
 }
 
+// Female-only lanes (pw-female): is this ambient ped's model a known female model? ped_info carries only a
+// model key, so the check is key equality against the female names in the catalogue pools. A key we do not
+// recognise as female fails the female-only gate (safe default); a male-only gate passes only when the model
+// is not provably female, so an unknown ambient ped is never blocked from a male-only faction by ignorance.
+bool modelIsFemaleKey(uint64_t model) {
+    for (const char* name : kPoliceFemaleModels)
+        if (modelKey(name) == model) return true;
+    for (int s = 0; s < kGangSetCount; ++s)
+        for (int m = 0; m < kGangSets[s].count; ++m)
+            if (isFemaleModelName(kGangSets[s].models[m]) && modelKey(kGangSets[s].models[m]) == model) return true;
+    for (const char* name : kGenericFemaleGangs)
+        if (modelKey(name) == model) return true;
+    for (const char* name : kLocalFemaleModels)
+        if (modelKey(name) == model) return true;
+    return false;
+}
+
+bool recruitMatchesGender(const KeroPedInfoV1& info, int gender) {
+    if (gender == 1) return modelIsFemaleKey(info.model);  // female only: only provably female peds
+    if (gender == 2) return !modelIsFemaleKey(info.model); // male only: provably female are excluded
+    return true;
+}
+
 bool isOurPed(KeroHandle h) {
     for (const Fighter& f : g_fighters)
         if (!f.despawned && sameHandle(f.h, h)) return true;
@@ -5560,7 +5775,7 @@ void recruitPass() {
     // 0.5.4: law/gang side rejections and the group-vs-model classifier are now separate reasons.
     int rOwn = 0, rInfo = 0, rDead = 0, rFlags = 0, rLaw = 0, rGang = 0, rGangGroup = 0, rGangModel = 0,
         rOther = 0, rAdoptFail = 0, rNoSide = 0, rLawNoSide = 0, rGangNoSide = 0, rAdded = 0,
-        firstCategory = -1;
+        rGangSex = 0, rLawSex = 0, firstCategory = -1;
     uint32_t firstSide = 0;
     for (int i = 0; i < found; ++i) {
         if (!handleValid(near[i]) || isOurPed(near[i])) {
@@ -5616,6 +5831,23 @@ void recruitPass() {
         if (faction < 0 || faction >= kSideCount || !g_sides[faction]) {
             ++rNoSide;
             continue;
+        }
+        // Female-only lanes (pw-female): a restricted faction only adopts peds of the requested sex. Sex is
+        // inferred from the ped's model key against the known *female* model names; anything we cannot prove
+        // female is skipped and tallied as rGangSex/rLawSex. The one-time note covers the whole skip reason.
+        {
+            const int pg = faction < g_planCount ? g_plans[faction].gender : 0;
+            if (pg == 1 || pg == 2) {
+                if (!recruitMatchesGender(info, pg)) {
+                    if (law) ++rLawSex; else ++rGangSex;
+                    if (!g_recruitSexLogged[faction]) {
+                        g_recruitSexLogged[faction] = true;
+                        logf(KEROSENE_LOG_INFO, "recruits: faction %d is %s; skipping peds of the other sex", faction,
+                             genderName(pg));
+                    }
+                    continue;
+                }
+            }
         }
         const uint32_t side = g_sides[faction];
 
@@ -5690,9 +5922,9 @@ void recruitPass() {
         logf(KEROSENE_LOG_INFO,
              "recruit scan: found %d, ours %d, info-failed %d, dead %d, flags %d, other-category %d, no-side %d, "
              "law-no-faction %d, gang-no-faction %d, adopt-failed %d, added %d (law %d, gang %d, "
-             "gang by group %d, gang by model %d); first category %d, first side %08X",
+             "gang by group %d, gang by model %d, wrong-sex gang %d, wrong-sex law %d); first category %d, first side %08X",
              found, rOwn, rInfo, rDead, rFlags, rOther, rNoSide, rLawNoSide, rGangNoSide, rAdoptFail, rAdded,
-             rLaw, rGang, rGangGroup, rGangModel, firstCategory, firstSide);
+             rLaw, rGang, rGangGroup, rGangModel, rGangSex, rLawSex, firstCategory, firstSide);
     }
 }
 
@@ -5958,6 +6190,16 @@ void KEROSENE_CALL onDuration(void*, int32_t value) { g_duration = clampInt(valu
 void KEROSENE_CALL onFormation(void*, int32_t value) { g_formation = clampInt(value, 0, 2); }
 void KEROSENE_CALL onFactionCount(void*, int32_t value) { g_factionCount = clampInt(value, 2, 4); }
 void KEROSENE_CALL onUseLocals(void*, int32_t value) { g_useLocals = value ? 1 : 0; }
+// Per-faction gender (pw-female lane). A slot's setting applies to whichever type lands in it; the "All
+// factions" shortcut is a global that, when switched, overwrites all four slot values.
+void KEROSENE_CALL onFactionGender0(void*, int32_t value) { g_factionGender[0] = clampInt(value, 0, 2); }
+void KEROSENE_CALL onFactionGender1(void*, int32_t value) { g_factionGender[1] = clampInt(value, 0, 2); }
+void KEROSENE_CALL onFactionGender2(void*, int32_t value) { g_factionGender[2] = clampInt(value, 0, 2); }
+void KEROSENE_CALL onFactionGender3(void*, int32_t value) { g_factionGender[3] = clampInt(value, 0, 2); }
+void KEROSENE_CALL onAllFactionsGender(void*, int32_t value) {
+    g_allFactionsGender = clampInt(value, 0, 2);
+    for (int i = 0; i < kMaxFactions; ++i) g_factionGender[i] = g_allFactionsGender;
+}
 void KEROSENE_CALL onAmbientRecruits(void*, int32_t value) { g_ambientRecruits = clampInt(value, 0, 24); }
 void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = clampInt(value, 50, 300); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
@@ -6048,6 +6290,7 @@ const char* const kIntensityOptions[] = {"Skirmish (4 v 4)", "Brawl (8 v 8)", "W
 const char* const kZoneOptions[] = {"Fixed at start", "Follow player"};
 const char* const kEndOptions[] = {"Timer", "Last standing", "Endless"};
 const char* const kFormationOptions[] = {"Gangs", "Gangs vs Police", "Random"};
+const char* const kGenderOptions[] = {"Mixed", "Female only", "Male only"};
 const char* const kCombatOptions[] = {"Assault", "Stand", "Cover"};
 const char* const kRoleOptions[] = {"Watching", "Join faction A", "Target"};
 const char* const kPursuitOptions[] = {"Squad", "Individual"};
@@ -6107,6 +6350,19 @@ void buildMenus() {
                                    g_useLocals, onUseLocals, nullptr));
         saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Include animals",
                                    "Add a hostile animal pack to the war.", g_includeAnimals, onAnimals, nullptr));
+        // Per-faction gender (pw-female lane). Slot N applies to faction N whatever type fills it; animals
+        // ignore it. Crew spawned by category (cars, boats, aircraft) is not gender-controlled.
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "All factions",
+                                  "Set every faction's gender at once. Mixed leaves each faction as-is below.",
+                                  kGenderOptions, 3, g_allFactionsGender, onAllFactionsGender, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 1 gender", "Who fights for faction 1 (slot 1).",
+                                  kGenderOptions, 3, g_factionGender[0], onFactionGender0, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 2 gender", "Who fights for faction 2 (slot 2).",
+                                  kGenderOptions, 3, g_factionGender[1], onFactionGender1, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 3 gender", "Who fights for faction 3 (slot 3).",
+                                  kGenderOptions, 3, g_factionGender[2], onFactionGender2, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Faction 4 gender", "Who fights for faction 4 (slot 4).",
+                                  kGenderOptions, 3, g_factionGender[3], onFactionGender3, nullptr));
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Combat style", "How spawned peds fight.",
                                  kCombatOptions, 3, g_combatStyle, onCombatStyle, nullptr));
         if (kSpawnCoverSupported)
@@ -6283,6 +6539,15 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_sessionWeaponSummaryLogged = false;
     g_sessionLearnedSummaryLogged = false;
     logSessionWeaponSummary();
+    // pw-female lane: the model-fail memo and the per-faction gender warnings are session-scoped too.
+    {
+        std::lock_guard<std::mutex> lock(g_modelFailMutex);
+        for (int i = 0; i < g_modelFailUsed; ++i) g_modelFails[i] = ModelFail{};
+        g_modelFailUsed = 0;
+        g_modelBlacklisted = 0;
+        g_modelFailSummaryLogged = false;
+    }
+    for (int i = 0; i < kMaxFactions; ++i) g_genderWarnLogged[i] = false;
     g_warActive = false;
     g_startItem = 0;
     g_fighters.clear();
@@ -6311,6 +6576,8 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_escMaxAir = clampInt(g_escMaxAir, 1, 2);
     g_escAirMode = clampInt(g_escAirMode, 0, 1);
     g_ambientRecruits = clampInt(g_ambientRecruits, 0, 24);
+    g_allFactionsGender = clampInt(g_allFactionsGender, 0, 2);
+    for (int i = 0; i < kMaxFactions; ++i) g_factionGender[i] = clampInt(g_factionGender[i], 0, 2);
     if (g_recruitRadius != 0) g_recruitRadius = clampInt(g_recruitRadius, 50, 300);
     g_aaGangs = g_aaGangs ? 1 : 0;
     g_trMode = clampInt(g_trMode, 0, 2);

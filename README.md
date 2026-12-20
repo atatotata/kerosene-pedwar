@@ -142,6 +142,12 @@ Addons > Ped War
     Use locals                         ambient local models instead of gang members; each faction gets
                                        its own subset (default off)
     Include animals                    extra hostile animal pack (default off)
+    All factions                       Mixed | Female only | Male only; sets all four faction slots;
+                                       Mixed leaves each per-faction slot as-is below (default Mixed)
+    Faction 1 gender                   slot 1: who fights for faction 1 (see All factions)
+    Faction 2 gender                   slot 2: likewise
+    Faction 3 gender                   slot 3: likewise
+    Faction 4 gender                   slot 4: likewise
     Combat style                       Assault | Stand | Cover
     Spawn near cover                   prefer spots shielded from the nearest enemy;
                                        may be slightly slower (default off; needs a
@@ -547,6 +553,11 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `nimbus`) is the game-knowledge subset of its Planes category rather than a data-driven filter.
 - **Crew models:** `spawn_vehicle_crew` picks the crew model from a world category, so car crew are the game's
   law/gang/ambient models for the faction type rather than the exact faction ped list used on foot.
+- **Gender-restricted factions:** Female only / Male only (Factions page) filters each faction's on-foot pool by
+  sex: gangs draw on their `g_f_m_*`/`g_m_*` models (Italian Mafia has no female flavour model in the catalogue,
+  so its female pool is the generic female gang set), police on `s_f_x_*_policeambient_00`/`s_m_x_*` variants,
+  locals on the `a_f_*`/`a_m_*` twins. Car, air and boat crews are category-spawned and stay mixed. Animals
+  ignore the setting. If a pool is empty after filtering, the faction falls back to mixed and logs it once.
 - **Wanted restore:** the World API has no wanted-level setter, so the wanted level cannot be restored on
   stop; Ped War simply stops clearing it.
 - **Catalogue API:** there is no ped-catalogue API, so faction model names are embedded and hashed in the

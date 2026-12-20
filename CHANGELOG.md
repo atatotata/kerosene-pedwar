@@ -5,7 +5,7 @@ All notable changes to Ped War are recorded here. The format is close to
 addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
 Kerosene World API (addon ABI 1.2).
 
-## [Unreleased] - 0.5.5-dev
+## [Unreleased] - 0.5.5
 
 ### Added
 
@@ -27,6 +27,12 @@ Kerosene World API (addon ABI 1.2).
   and the cleanup worker job untracks every surviving finite fighter before despawn (stop, shutdown, reclaims).
 - On a Kerosene without `ped_ammo_set` the Finite Ammo row becomes a "Needs Kerosene with ped_ammo_set (ABI 1.3)"
   info row, one warning is logged, and ammo stays infinite.
+- Per-faction gender: **Factions > All factions / Faction 1-4 gender** (Mixed / Female only / Male only),
+  saved. A female-only faction spawns from its female pools (gang `g_f_m_*` flavour models, with the generic
+  female gang set for Italian Mafia, which has none in the catalogue; `s_f_x_*_policeambient_00` variants for
+  police; `a_f_*` ambient females for locals). Car, air and boat crews are still spawned by category and are
+  not sex-controlled. A spawn failure advances to the next model in the pool, and a model that fails twice is
+  dropped for the session. Female-only factions only adopt female ambient recruits.
 
 ### Notes
 
