@@ -1,13 +1,16 @@
 # Ped War
 
 A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
-It is built against Kerosene's **World API** `feat/ped-ammo` branch (addon ABI 1.3) and lives under
-**Addons > Ped War**.
+It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
+(fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
+and lives under **Addons > Ped War**.
 Current version: **0.5.5**.
 
-0.5.5 needs the Kerosene from `feat/ped-ammo` (ABI 1.3, same major 1). It still loads on older World API builds,
-but the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays
-infinite there.
+Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
+still loads — it declares addon ABI minor 1, never the header's 6 — but every World API field fails
+`KEROSENE_API_HAS`, so its page shows only the World API requirement stub row and the addon stays inert. On
+older World API builds the Finite Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`)
+and ammo stays infinite there.
 
 Ped War spawns its own micro-factions in a ring around the player, gives each faction a relationship side,
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
@@ -20,18 +23,18 @@ and safety caps are all menu settings and are saved between sessions.
 
 - The **LarpCity GTA VI emulator** (or a compatible build) with **ViceHook**
   installed. Kerosene runs on ViceHook.
-- **Kerosene with the World API** (addon API 1.2). A stock Kerosene
-  0.11.0-alpha release does not have it yet; the World API is an upstream pull
-  request. The `-with-Kerosene-WorldAPI` release zip bundles a Kerosene build
-  that has it.
+- **Kerosene with the World API**: the custom World API fork (fork addon ABI 1.6, built on upstream Kerosene
+  **0.14.2-alpha**). Stock Kerosene 0.14.2-alpha has no World API fields. The `-with-Kerosene-WorldAPI`
+  release zip bundles a Kerosene build from the pinned fork commit.
 - Ped War itself needs no ViceHook SDK, import library or extra DLLs: it talks
   only to Kerosene's addon API table.
 
-On a Kerosene without the World API the addon still loads, but its page shows
-only the `Needs Kerosene with World API (addon API 1.2)` row.
+On stock Kerosene 0.14.2-alpha, or any Kerosene without the World API fields, the addon still loads, but its
+page shows only the World API requirement stub row and the addon stays inert.
 
-The addon declares addon ABI **1.1** so release Kerosene 0.10.2 does not reject it for a higher minor; the
-World API fields are detected with `KEROSENE_API_HAS`. The Kerosene loader only rejects a major mismatch.
+The addon declares addon ABI **1.1** (`abi_minor = 1`) so release Kerosene 0.10.2 does not reject it for a
+higher minor; it never reports the header's minor 6. The Kerosene loader only rejects a major mismatch, and the
+World API fields are detected with `KEROSENE_API_HAS`.
 
 ## Install
 
@@ -46,11 +49,13 @@ Grab a zip from [Releases](https://github.com/atatotata/kerosene-pedwar/releases
   folder). Use it for a fresh install or when your Kerosene does not have the
   World API yet.
 
-The bundled Kerosene is built from upstream **Kerosene 0.11.0-alpha** plus the
-**World API pull request**, MIT-licensed (see `LICENSE-Kerosene`). It is not an
-official Kerosene build. Once the World API lands in an official Kerosene
-release, delete `Kerosene.asi` and the `Kerosene\` folder and install the
-official release instead; keep `PedWar.asi`.
+The bundled Kerosene is the custom **World API fork** (addon ABI 1.6) rebased on
+upstream **Kerosene 0.14.2-alpha**, MIT-licensed (see `LICENSE-Kerosene`). It is
+not an official Kerosene build. Once the World API lands in an official
+Kerosene release, delete `Kerosene.asi` and the `Kerosene\` folder and install
+the official release instead; keep `PedWar.asi`. Stock Kerosene 0.14.2-alpha has
+no World API fields, so Ped War loads there but shows only the World API
+requirement stub row and stays inert.
 
 ### Steps
 
@@ -110,14 +115,19 @@ tools\vendor-header.ps1 -From C:\src\kerosene\include
 That copies the header into `include\` and rewrites `VENDORED.md` (repo/branch/commit are read from the
 checkout when possible).
 
-The current header comes from `atatotata/Kerosene` `feat/ped-ammo` @ `eac980b`
-(`eac980bff65bac531e783026aca3934bb93367e5`): ABI 1.3 with the ped-ammo calls `ped_ammo_get` / `ped_ammo_set`,
-`KEROSENE_UNSUPPORTED = 10`, `KEROSENE_AMMO_FINITE` and `KEROSENE_AMMO_STRIP_WHEN_EMPTY`, copied byte-for-byte
-from that branch. The pinned commit is in `include\VENDORED.md` and the release workflow builds the bundled
-Kerosene from that exact commit.
+The current header comes from `atatotata/Kerosene` `feature/world-api-0.14.2` @ `212cf01`
+(`212cf011b6fb3f4ece6897baf0f57a0c166067e0`): the custom World API fork (fork ABI 1.6, minor 6) rebased on
+upstream Kerosene v0.14.2-alpha. It keeps every stock ABI 1.3 field first and unchanged (so stock 0.14.2-alpha
+offsets match) and appends the World API fields after them, ending with `item_give` and `world_timers_reset`
+(neither used by Ped War). Copied byte-for-byte from that branch. The pinned commit is in `include\VENDORED.md`
+and the release workflow builds the bundled Kerosene from that exact commit.
 
-0.5.5 needs the Kerosene from `feat/ped-ammo` (ABI 1.3, same major 1). It loads on older World API builds, but
-there the Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays infinite.
+Ped War is compiled against this header (rebuild required whenever the header changes, because the World API
+offsets after the stock 1.3 fields shift), still declares `abi_minor = 1`, and gates every World API call with
+`KEROSENE_API_HAS`; it does not check `sizeof(KeroseneApiV1)`. On stock Kerosene 0.14.2-alpha (ABI 1.3 table)
+all those checks are false, so Ped War loads, shows only the World API requirement stub row and stays inert.
+0.5.5 still needs the fork's World API for full function; on older World API builds without `ped_ammo_set` the
+Ammo rows show as unavailable (`Needs Kerosene with ped_ammo_set (ABI 1.3)`) and ammo stays infinite.
 
 To build and package a release locally, run `tools\package.ps1`. It builds and
 writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
@@ -592,4 +602,4 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
 
 Ped War is MIT-licensed; see [LICENSE](LICENSE). Author: otattemita <otakun@outlook.com>.
 
-The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from upstream 0.11.0-alpha plus the World API pull request. It is not an official Kerosene build.
+The optional with-Kerosene release zip bundles Kerosene (MIT, [LICENSE-Kerosene](https://github.com/ACDevkit/Kerosene/blob/master/LICENSE)) built from the custom World API fork (ABI 1.6) rebased on upstream 0.14.2-alpha. It is not an official Kerosene build.

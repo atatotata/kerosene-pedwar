@@ -2,9 +2,29 @@
 
 All notable changes to Ped War are recorded here. The format is close to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are the
-addon's own `addon_info.version`, not a SemVer promise. Ped War targets the
-Kerosene World API (addon ABI 1.3; runs on older World API builds too, where the Finite Ammo rows show as
-unavailable).
+addon's own `addon_info.version`, not a SemVer promise. Ped War is built against
+the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
+upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
+unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
+
+## [Unreleased]
+
+### Changed
+
+- Re-vendored `include/kerosene_addon.h` byte-for-byte from the custom Kerosene World API fork
+  (`atatotata/Kerosene` `feature/world-api-0.14.2` @ `212cf01`): fork addon ABI 1.6 (minor 6) rebased on
+  upstream Kerosene v0.14.2-alpha. All stock ABI 1.3 fields stay first and unchanged (added stock 1.3 workshop,
+  HUD/draw, hotkey/input and services calls are unused by Ped War); the World API fields are appended after them
+  and end with `item_give` and `world_timers_reset` (neither used by Ped War). Because the stock fields before
+  the World API changed since the previous snapshot, all World API field offsets moved; PedWar.asi is rebuilt
+  against the new header. `include/VENDORED.md` updated (2026-12-21).
+- Compatibility audit: Ped War still declares explicit addon ABI minor **1** (not the header's 6), gates every
+  World API field with `KEROSENE_API_HAS`, and has no `sizeof(KeroseneApiV1)` check, so the rebuilt binary is
+  accepted by stock Kerosene 0.14.2-alpha (ABI 1.3 table): every World API check is false there, the menu shows
+  only the World API requirement stub row and the addon stays inert. No World API function Ped War uses was
+  added, removed or changed by the rebase; no Ped War features or behaviour changed and the version stays 0.5.5.
+- Docs: README/INSTALL compatibility requirements now name the custom Kerosene World API 1.6 fork on upstream
+  0.14.2-alpha as the full-function host and note the inert stub on stock 0.14.2-alpha.
 
 ## [0.5.5] - 2026-12-20
 

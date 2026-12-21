@@ -16,16 +16,18 @@ REQUIREMENTS
 
 - The LarpCity GTA VI emulator (or a compatible build) with ViceHook installed.
   Kerosene runs on ViceHook.
-- Kerosene with the World API (addon API 1.3). 0.5.5 needs the Kerosene from the
-  feat/ped-ammo branch (ABI 1.3, same major 1) for Finite Ammo. It still loads on
-  older World API builds (API 1.2), but there the Finite Ammo / Ammo per Fighter /
-  When Empty rows show as unavailable ("Needs Kerosene with ped_ammo_set (ABI 1.3)")
-  and ammo stays infinite.
+- Kerosene with the World API: the custom World API fork (fork addon ABI 1.6),
+  rebased on upstream Kerosene 0.14.2-alpha. Stock Kerosene 0.14.2-alpha has no
+  World API fields. On older World API builds (API 1.2/1.3 without the World
+  API calls) the Finite Ammo / Ammo per Fighter / When Empty rows show as
+  unavailable ("Needs Kerosene with ped_ammo_set (ABI 1.3)") and ammo stays
+  infinite.
 - Ped War itself needs no ViceHook SDK or extra DLLs: addon .asi files talk to
   Kerosene's addon API table.
 
-If Kerosene does not have the World API, Ped War still loads, but its page only
-shows "Needs Kerosene with World API (addon API 1.2)".
+Ped War declares addon ABI minor 1. On stock Kerosene 0.14.2-alpha, or any
+Kerosene without the World API fields, it still loads, but its page only shows
+the World API requirement stub row and the addon stays inert.
 
 
 WHICH ZIP
@@ -37,7 +39,8 @@ PedWar-0.5.5.zip
 
 PedWar-0.5.5-with-Kerosene-WorldAPI.zip
     Ped War plus a ready-to-drop Kerosene build: Kerosene.asi and its Kerosene\
-    data folder, built from the Kerosene feat/ped-ammo branch (ABI 1.3, MIT).
+    data folder, built from the custom Kerosene World API fork (fork ABI 1.6,
+    rebased on upstream 0.14.2-alpha, MIT).
     Pick this for a fresh install or when your Kerosene does not have the
     World API yet.
 
@@ -123,5 +126,5 @@ LICENCES
 Ped War: MIT (see LICENSE).
 Bundled Kerosene: MIT (see LICENSE-Kerosene). Kerosene is
 Copyright (c) the Kerosene contributors, upstream https://github.com/ACDevkit/Kerosene.
-Ped War's bundled Kerosene is built from the feat/ped-ammo branch (ABI 1.3); it
-is not an official Kerosene build.
+Ped War's bundled Kerosene is built from the custom World API fork (fork ABI 1.6,
+rebased on upstream 0.14.2-alpha); it is not an official Kerosene build.

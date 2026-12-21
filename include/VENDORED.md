@@ -4,13 +4,11 @@
 It is vendored so Ped War builds without a Kerosene trainer checkout.
 
 - **Source repo:** https://github.com/atatotata/Kerosene
-- **Branch:** `feat/ped-ammo`
-- **Commit:** `f85f5a12538d2161d8c6476115dbdf5d11aa0b48` (`f85f5a1`)
-- **Addon ABI:** 1.3 (World API; adds the ABI 1.3 ped-ammo calls `ped_ammo_get`/`ped_ammo_set` after `ped_release`, `KEROSENE_UNSUPPORTED = 10`, `KEROSENE_AMMO_FINITE`, `KEROSENE_AMMO_STRIP_WHEN_EMPTY`)
-- **Vendored:** 2026-12-20
+- **Branch:** `feature/world-api-0.14.2`
+- **Commit:** `212cf011b6fb3f4ece6897baf0f57a0c166067e0` (`212cf01`)
+- **Addon ABI:** 1.6 (World API; fork ABI minor 6 on upstream Kerosene v0.14.2-alpha `4ca0a3c`; stock ABI 1.3 fields unchanged and first, World API appended after them)
+- **Vendored:** 2026-12-21
 - **License:** MIT (same as Kerosene; see `../LICENSE`)
 
 Do not edit the header by hand. Refresh it with `tools/vendor-header.ps1`, which
 copies a current header from a trainer include directory and rewrites this file.
-
-The release workflow builds the bundled Kerosene.asi from the commit above.
