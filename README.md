@@ -19,7 +19,8 @@ aircraft and boats.
 - [Menu](#menu)
 - [How it fights](#how-it-fights)
 - [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements)
-- [Escalation](#escalation), [Finite ammo](#finite-ammo) and [Police truce](#police-truce)
+- [Escalation](#escalation), [Finite ammo](#finite-ammo), [Police truce](#police-truce) and
+  [Moving war](#moving-war)
 - [World-ped cap](#world-ped-cap) and [Logging](#logging)
 - [Known limits / World API gaps](#known-limits--world-api-gaps)
 - [FAQ](#faq)
@@ -33,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.6-dev** (a development build; tagged releases are on the
+Current version: **0.5.7-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -69,6 +70,8 @@ and safety caps are all menu settings and are saved between sessions.
 - **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
 - **Police truce (0.5.6-dev, off by default)** - in gang-vs-gang wars, enough ambient police in the zone can make the
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
+- **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
+  on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -242,6 +245,14 @@ Addons > Ped War
                                        effect next war)
     Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
                                        during a truce (default 25%; takes effect next war)
+    Moving war                         follow mode only: while you drive, rival cars and
+                                       crews clash on the road ahead; foot, car and
+                                       transport waves pause while rolling (default off;
+                                       takes effect next war; see "Moving war")
+    Skirmish spacing                   15 s | 20 s | 30 s (or spacing x 9 m driven) between
+                                       rolling skirmishes (default 20 s; takes effect next war)
+    Skirmish lead                      140 m | 180 m | 220 m ahead of your vehicle
+                                       (default 180 m; takes effect next war)
   Combat >
     Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
     Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
@@ -636,6 +647,65 @@ not qualify).
   room for truce police (the truce then ends); the truce does not stop the game's wanted system or scripted
   police, only the war's own factions. Not verified in-game yet.
 
+## Moving war
+
+**Factions > Moving war** (default **off**) turns Follow-player wars into rolling road skirmishes: while you drive
+fast, rival cars spawn ahead on the road, stop, unload and their crews become ordinary fighters, and the foot, car
+and transport waves pause for as long as you keep rolling. It is set up by three saved settings snapshotted at war
+start (changing them mid-war takes effect next war):
+
+- **Moving war**: on/off (default off).
+- **Skirmish spacing**: 15, 20 or 30 s (default 20 s). A skirmish is due when that long has passed since the last
+  one **or** when you have driven spacing x 9 m while rolling (20 s -> 180 m).
+- **Skirmish lead**: 140, 180 or 220 m ahead of your vehicle (default 180 m).
+
+How it works:
+
+- **Follow-player mode only.** In Fixed zone mode nothing happens. It needs the vehicle World API plus `ped_info`
+  (so a war started without it logs `moving war off (vehicle World API missing)` and ignores the toggle).
+- **Rolling**: the player must sit in a live vehicle (not destroyed) and hold **12 m/s for 2.5 s**. Before rolling
+  starts a worker land check asks for a road node 20-80 m ahead; a node 15-95 m ahead at road level (within 8 m of
+  the vehicle) is required, so boats away from shore and aircraft in the air normally do not start it (off-road
+  driving near a road can still pass - the land check is a heuristic). Rolling stops when the speed stays below
+  **4 m/s for 3 s**, when the player leaves the vehicle or it is gone/destroyed, when the zone mode is no longer
+  Follow, or when a 0.25 s position sample jumps more than **200 m** (teleport; that also releases the skirmishes).
+  The log says `moving war: rolling at X m/s` on start and `moving war off (reason)` on stop.
+- **Spawning**: at most **2** skirmishes at once; each is two cars (one per faction) with **3 crew** each. Two
+  rival factions with plans are picked (fewest alive first, rotated on ties, the previous pair avoided when another
+  rival pair exists, so four factions alternate pairs). A worker job spends at most one road query per tick
+  (shared budget with car waves): `road_node_toward` finds the first node **lead** +/- 40 m ahead, validated to be
+  genuinely ahead (`dot(node - vehicle, travel direction) >= 0.3 x distance`, road level within 10 m) so the
+  nearest-node fallback behind the vehicle is rejected, then a second node 8-20 m away takes the rival car. Nodes
+  are reserved with the existing 8 m car-node rule; the car models come from the same tier tables as car waves.
+  No valid node ahead is logged rate-limited as `moving: no road node ahead`.
+- **Crew and cars**: on the UI fiber each car gets `vehicle_prepare`, every crew member gets the faction side,
+  combat style, accuracy and the car-crew loadout (same as car waves) and a faction-colour vehicle blip while
+  `Faction blips` is on. After **1.4 s** both cars get `vehicle_unload(veh, 0)`; **2 s** later the living crew
+  become normal `Fighter`s exactly like car crews (dead or missing crew are despawned, fighters get the faction
+  side, combat style, accuracy and loadout, finite-ammo flag if that war has it). The cars stay as empty props
+  tracked by the moving war: a car is despawned with `despawn` (and its blip removed) once it is more than **190 m**
+  from the player, or it is destroyed (`exists == 0` or health <= 0), or the skirmish is older than **25 s** with
+  the player more than **120 m** away. Converted crew are ordinary fighters from then on: pursuit, stalemate
+  pushes, relocate and cleanup treat them like any other fighter.
+- **While rolling**: foot waves, car waves and transport waves (boats, paradrops, plane landings) pause; aircraft
+  waves keep their own timer. Existing fighters keep fighting, and `relocatePass` brings stragglers beyond 2.5x the
+  zone radius back. When rolling ends the normal wave timers simply continue.
+- **Budget**: before a skirmish is posted its 6 crew are reserved and counted exactly like car-crew pending slots
+  in every room calculation (foot, car, air waves, relocate, slot usage), and its 2 cars count in the 12-vehicle
+  world budget (shared with cars, cover cars, aircraft and transports in flight). A war-end summary adds
+  `moving skirmishes sent N, crews converted M, cars despawned K` when Moving war was on for that war.
+- **Cleanup**: stopping the war, Clean up now, addon shutdown and a teleport jump release the in-flight spawns and
+  despawn unconverted crew, tracked skirmish cars and their blips (`releaseMovingSkirmishes`); converted crew are
+  cleaned up with the other fighters. Accounting balances: unconverted crew sit in the moving-crew pending count,
+  converted crew in `g_fighters`, never both.
+
+Limitations: skirmishes are skipped while the **Police truce** is active (no spawns during the truce; the roll
+continues); the skirmish cars are props after the crews unload and do not chase or fire; crews do not fight from
+the cars; the landing direction comes from position deltas (a heading fallback assumes the header's degrees and
+is only used before the first usable delta); the land check and the road queries are heuristics, so a road next to
+water or a bridge can still let a boat or a plane through; **not verified in-game yet** - 0.5.7-dev is
+build-validated only.
+
 ## World-ped cap
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
@@ -698,6 +768,15 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   police ped; relation failures log once per war. The 5 s telemetry line adds `truce A police P holdouts H` and
   the war-end summary adds `police truce: starts S, active T s, truce police killed K, released R` when the war
   started with the truce enabled.
+- Moving war (0.5.7-dev): the war-start settings line adds `moving war on (follow mode only, spacing S s or D m,
+  lead L m)` or `moving war off`; `pedwar: moving war: rolling at X m/s` when a rolling stretch starts and
+  `pedwar: moving war off (reason)` when it ends (slow, player left the vehicle, fixed zone mode, teleport, ...);
+  `moving skirmish N: <model> x2|A + B (faction A vs B, crew 3 each) ahead X m on road node`, `unload ordered`,
+  `converted X/Y crew into fighters`, `car C (model) despawned (destroyed|behind|aged out|...)` and `done` per
+  skirmish; while rolling a 5 s line `moving: speed X m/s, skirmishes N, sent T`; rate-limited skips for ped
+  budget, vehicle limit, no rival pair, `moving: no road node ahead`, `moving: no road node 8-20 m from the first
+  for the rival car` and a land-check hold-off. The war-end summary adds `moving skirmishes sent N, crews converted
+  M, cars despawned K` when the war started with Moving war on.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped.

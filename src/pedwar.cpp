@@ -110,6 +110,14 @@ int g_truceHoldoutIdx = 2;  // 0..3 -> 0, 10, 25, 40 % holdouts per gang
 const int kPoliceNeededChoices[4] = {2, 4, 6, 8};
 const int kTruceHoldoutChoices[4] = {0, 10, 25, 40};
 
+// Moving war (0.5.7, off by default): rolling road skirmishes while the player drives in Follow-player mode.
+// Snapshotted at startWar, so changes take effect next war.
+int g_movingWar = 0;          // off/on
+int g_movingSpacingIdx = 1;   // 0..2 -> 15, 20, 30 s
+int g_movingLeadIdx = 1;      // 0..2 -> 140, 180, 220 m
+const int kMovingSpacingChoices[3] = {15, 20, 30};
+const int kMovingLeadChoices[3] = {140, 180, 220};
+
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
 int g_trBoatWaves = 0;
@@ -288,6 +296,8 @@ void cleanupNow(std::vector<Fighter>& list);  // defined after the spawn jobs; r
 int carCrewPending();
 int airCrewPending();
 int transportCrewPending();
+int movingCrewPending();
+bool findPlayer(KeroHandle* out);
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
 bool isGangFaction(int i);  // defined with the recruit classifier; used by the truce matrix and side helper
@@ -575,6 +585,141 @@ int g_carWavesSent = 0;
 int g_carStyle[kSideCount] = {};
 double g_carTimer = 0.0;
 double g_airTimer = 0.0;
+
+// ---- moving war state (0.5.7) -------------------------------------------------------------------
+// Rolling road skirmishes while the player drives in Follow-player mode. The live settings are snapshotted in
+// startWar; the running war reads only g_warMoving / g_warMovingSpacing / g_warMovingLead.
+constexpr int kMovingMaxSkirmishes = 2;      // fixed slots in g_moving, at most two at once
+constexpr int kMovingCrewPerCar = 3;
+constexpr int kMovingCrewCap = 4;            // handle array size (spawn_vehicle_crew cap)
+constexpr float kMovingStartSpeed = 12.f;    // m/s held for kMovingStartHold starts rolling
+constexpr double kMovingStartHold = 2.5;
+constexpr float kMovingStopSpeed = 4.f;      // m/s held for kMovingStopHold stops rolling
+constexpr double kMovingStopHold = 3.0;
+constexpr float kMovingTeleportJump = 200.f; // sample jump over the sample window: teleport
+constexpr double kMovingSampleEvery = 0.25;
+constexpr float kMovingDistPerSec = 9.f;     // distance trigger: spacing seconds x 9 m (20 s -> 180 m)
+constexpr double kMovingUnloadAt = 1.4;      // crew unload order this long after the skirmish spawns
+constexpr double kMovingConvertAfter = 2.0;  // crew become Fighters this long after the unload order
+constexpr double kMovingWatch = 0.5;
+constexpr float kMovingBehind = 190.f;       // recycle a skirmish car this far behind the player ...
+constexpr double kMovingMaxAge = 25.0;       // ... or older than this with the player > 120 m away
+constexpr float kMovingOldDistance = 120.f;
+
+enum MovingStage { MOVE_SETTLE = 0, MOVE_WAIT_CONVERT, MOVE_EMPTY };
+
+struct MovingSkirmish {
+    bool used = false;
+    int index = 0;
+    int faction[2] = {0, 0};
+    uint64_t model[2] = {0, 0};
+    char modelName[2][32] = {};
+    KeroHandle veh[2] = {};
+    bool carPresent[2] = {false, false};     // true until that car is despawned
+    int blip[2] = {0, 0};
+    KeroHandle crew[2][kMovingCrewCap] = {};
+    int crewCount[2] = {0, 0};
+    bool crewConverted = false;
+    int stage = MOVE_SETTLE;
+    double age = 0.0, stageTimer = 0.0, watchTimer = 0.0;
+    KeroVec3 pos[2] = {};
+    float ahead = 0.f;
+};
+
+struct MovingSpawnCtx {
+    unsigned epoch = 0;
+    unsigned gen = 0;        // moving-generation stamp: results from a released stretch are discarded
+    KeroVec3 origin{};       // player vehicle position when the skirmish was requested
+    KeroVec3 dir{};          // horizontal travel direction (unit)
+    float lead = 180.f;
+    int faction[2] = {0, 1};
+    uint64_t model[2] = {0, 0};
+    char modelName[2][32] = {};
+    int crew = kMovingCrewPerCar;
+    uint32_t seed = 0;
+    int attempt = 0;
+    int step = 0;            // 0 find nodeA, 1 find the rival node and spawn
+    KeroVec3 nodeA{};
+    float headingA = 0.f;
+};
+
+struct MovingProbeCtx {
+    unsigned epoch = 0;
+    unsigned gen = 0;
+    KeroHandle veh{};
+    KeroVec3 pos{};
+    KeroVec3 dir{};
+};
+
+struct MovingSpawnResult {
+    unsigned epoch = 0;
+    unsigned gen = 0;
+    bool ok = false;
+    bool limit = false;
+    int failReason = 0;      // 0 none, 1 no node ahead, 2 no rival node, 3 spawn failed
+    int faction[2] = {0, 1};
+    uint64_t model[2] = {0, 0};
+    char modelName[2][32] = {};
+    KeroHandle veh[2] = {};
+    KeroHandle crew[2][kMovingCrewCap] = {};
+    int crewCount[2] = {0, 0};
+    int reserved = 0;
+    KeroVec3 pos[2] = {};
+    float ahead = 0.f;
+};
+
+struct MovingProbeResult {
+    unsigned epoch = 0;
+    unsigned gen = 0;
+    KeroHandle veh{};
+    bool ok = false;
+};
+
+struct MovingCleanup {
+    int vehicles = 0;
+    int blips = 0;
+    int crew = 0;
+};
+
+bool g_warMoving = false;     // snapshot: moving war on for this war
+int g_warMovingSpacing = 20;  // snapshot: seconds between skirmishes
+int g_warMovingLead = 180;    // snapshot: metres ahead of the player vehicle
+MovingSkirmish g_moving[kMovingMaxSkirmishes];
+std::vector<MovingSpawnResult> g_movingQueue;
+std::vector<MovingProbeResult> g_movingProbeQueue;
+std::mutex g_movingMutex;
+std::atomic<int> g_movingJobs{0};     // skirmish spawn jobs in flight (each = 2 cars, 6 crew)
+std::atomic<int> g_movingReserve{0};  // crew of those jobs, budgeted before they exist
+std::atomic<unsigned> g_movingGen{0}; // bumped when a rolling stretch is released: older job results are dropped
+std::atomic<bool> g_movingLimitHit{false};
+// Rolling detection (UI tick only).
+bool g_movingRolling = false;
+double g_movingFastSec = 0.0, g_movingSlowSec = 0.0;
+double g_movingSampleTimer = 0.0;
+bool g_movingHaveSample = false;
+double g_movingSampleTime = 0.0;
+KeroVec3 g_movingSamplePos{};
+bool g_movingHaveDir = false;
+KeroVec3 g_movingDir{};
+bool g_movingProbeInFlight = false;
+bool g_movingProbeDone = false;       // a probe result is waiting to be consumed
+bool g_movingProbeOk = false;
+KeroHandle g_movingProbeVeh{};
+double g_movingProbeAt = -1e9;
+double g_movingPlayerTimer = 0.0;
+bool g_movingHaveTickPos = false;
+KeroVec3 g_movingLastTickPos{};
+double g_movingSinceLastTime = 0.0;
+float g_movingSinceLastDist = 0.f;
+double g_movingLogTimer = 0.0;
+double g_movingNoNodeAt = -1e9, g_movingRivalNodeAt = -1e9, g_movingBudgetAt = -1e9;
+double g_movingVehLimitAt = -1e9, g_movingSpawnFailAt = -1e9, g_movingLandAt = -1e9;
+double g_movingNoPairAt = -1e9;
+int g_movingSerial = 0;
+int g_movingSent = 0, g_movingConverted = 0, g_movingCarsGone = 0;
+int g_movingLastPair[2] = {-1, -1};
+int g_movingPairCursor = 0;
+int g_movingCarStyle[kSideCount] = {};
 
 // ---- escalation state (0.3.0) -------------------------------------------------------------------
 // 32-bit joaat weapon hashes, one primary list per tier (T4 is the explosive list) plus a T0 sidearm pool.
@@ -2136,13 +2281,14 @@ void slotUsageText(char* out, size_t cap, bool limitHit = false) {
     const int owned = ownedPedCount();  // fighters (alive and dead) + pending spawn jobs
     const int cleanup = g_cleanupPending.load();
     const int car = carCrewPending(), air = airCrewPending(), transport = transportCrewPending();
-    const int accounted = owned + cleanup + car + air + transport;
+    const int moving = movingCrewPending();
+    const int accounted = owned + cleanup + car + air + transport + moving;
     std::snprintf(out, cap,
                   "slot usage: accounted %d/%d = fighters %d alive (%d recruited) + %d dead awaiting despawn (%d "
                   "recruited) + %d pending spawns + %d cleanup in flight + %d car crews + %d air crews + %d "
-                  "transport crews",
+                  "transport crews + %d moving crews",
                   accounted, worldPedLimit(), live, recruits, dead, deadRecruits, pending, cleanup, car, air,
-                  transport);
+                  transport, moving);
     if (limitHit) {
         char extra[64];
         const int unaccounted = worldPedLimit() - accounted;
@@ -2352,7 +2498,7 @@ void relocatePass() {
     // fighters are still awaiting their cleanup job, so they keep counting against the cap (0.5.2).
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
     int room = cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
-               transportCrewPending();
+               transportCrewPending() - movingCrewPending();
     for (int faction = 0; faction < g_planCount && room > 0; ++faction) {
         int count = std::min(missing[faction], room);
         if (count <= 0) continue;
@@ -4351,7 +4497,872 @@ void updateTransports(double dt) {
     }
 }
 
+// ---- moving war (0.5.7) -------------------------------------------------------------------------
+// Follow-player mode only: while the player drives fast on a road, rival cars spawn ahead on road nodes, unload
+// three crew each and those crew become ordinary Fighters. Foot, car and transport waves pause while rolling;
+// aircraft keep their own timer. Everything here uses the existing World API only.
+bool hasMovingWarApi() {
+    return g_api && hasCars() && KEROSENE_API_HAS(g_api, ped_info) && KEROSENE_API_HAS(g_api, vehicle_info) &&
+           KEROSENE_API_HAS(g_api, road_node_toward);
+}
+bool movingRollingActive() { return g_warActive && g_warMoving && g_movingRolling; }
+
+// Crew that hold world-ped slots without being in g_fighters yet: movings jobs in flight plus unconverted crew
+// of active skirmishes. Budgeted everywhere carCrewPending() is.
+int movingCrewPending() {
+    int n = std::max(0, g_movingReserve.load());
+    for (const MovingSkirmish& s : g_moving)
+        if (s.used && !s.crewConverted) n += s.crewCount[0] + s.crewCount[1];
+    return n;
+}
+
+// Vehicles the moving war still owns: two per spawn job in flight plus each tracked skirmish car.
+int movingVehicleCount() {
+    int n = 2 * std::max(0, g_movingJobs.load());
+    for (const MovingSkirmish& s : g_moving)
+        if (s.used)
+            for (int c = 0; c < 2; ++c)
+                if (s.carPresent[c]) ++n;
+    return n;
+}
+
+// Every vehicle in the 12-vehicle world budget: cars (incl. cover cars), aircraft, transports, moving skirmishes
+// and all spawn jobs in flight.
+int totalWorldVehicles() {
+    return int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
+           std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load()) +
+           movingVehicleCount();
+}
+
+int movingUsedSlots() {
+    int n = 0;
+    for (const MovingSkirmish& s : g_moving)
+        if (s.used) ++n;
+    return n;
+}
+
+// Skirmishes still in their spawn/unload window (plus jobs in flight), for telemetry and the 2-skirmish cap.
+int movingActiveSkirmishes() {
+    int n = std::max(0, g_movingJobs.load());
+    for (const MovingSkirmish& s : g_moving)
+        if (s.used && !s.crewConverted) ++n;
+    return n;
+}
+
+bool movingWarnDue(double& stamp, double gap = 10.0) {
+    if (g_elapsed - stamp < gap) return false;
+    stamp = g_elapsed;
+    return true;
+}
+
+void attachMovingBlip(MovingSkirmish& s, int c) {
+    if (!g_blips || !hasBlips(g_api) || s.blip[c] > 0 || !handleValid(s.veh[c])) return;
+    const int faction = s.faction[c];
+    const int32_t b = g_api->blip_attach(g_api->context, s.veh[c], blipSprite(faction), blipColour(faction));
+    if (b > 0) {
+        s.blip[c] = b;
+        if (hasBlipColour()) g_api->blip_colour(g_api->context, b, blipColourId(faction));
+    }
+}
+
+bool removeMovingBlip(MovingSkirmish& s, int c) {
+    bool removed = false;
+    if (s.blip[c] > 0 && g_api && hasBlips(g_api)) {
+        g_api->blip_remove(g_api->context, s.blip[c]);
+        removed = true;
+    }
+    s.blip[c] = 0;
+    return removed;
+}
+
+// Despawn one skirmish car (through g_api->despawn) and forget it. Before conversion its crew go with it; after
+// conversion the crew are ordinary Fighters owned by g_fighters and are left alone.
+void despawnMovingCar(MovingSkirmish& s, int c, const char* why, MovingCleanup* out) {
+    if (!s.carPresent[c]) return;
+    if (removeMovingBlip(s, c) && out) ++out->blips;
+    if (g_api) {
+        if (handleValid(s.veh[c])) g_api->despawn(g_api->context, s.veh[c]);  // evicts anyone still inside
+        if (!s.crewConverted) {
+            for (int i = 0; i < s.crewCount[c] && i < kMovingCrewCap; ++i) {
+                if (handleValid(s.crew[c][i])) {
+                    g_api->despawn(g_api->context, s.crew[c][i]);
+                    if (out) ++out->crew;
+                }
+                s.crew[c][i] = KEROSENE_HANDLE_NONE;
+            }
+            s.crewCount[c] = 0;
+        }
+    }
+    s.veh[c] = KEROSENE_HANDLE_NONE;
+    s.carPresent[c] = false;
+    ++g_movingCarsGone;
+    if (out) ++out->vehicles;
+    logf(KEROSENE_LOG_INFO, "moving skirmish %d: car %d (%s) despawned (%s)", s.index, c, s.modelName[c], why);
+}
+
+// Unloaded skirmish crew become ordinary Fighters, exactly like convertCarCrew: same list, telemetry, retarget,
+// cap and finite-ammo rule. Dead or vanished crew are despawned here and their handles cleared so nothing can
+// despawn them twice.
+void convertMovingCrew(MovingSkirmish& s) {
+    if (s.crewConverted) return;
+    int added = 0, total = 0;
+    for (int c = 0; c < 2; ++c) {
+        for (int i = 0; i < s.crewCount[c] && i < kMovingCrewCap; ++i) {
+            if (!handleValid(s.crew[c][i])) continue;
+            ++total;
+            KeroPedInfoV1 info{};
+            info.size = sizeof info;
+            if (g_api->ped_info(g_api->context, s.crew[c][i], &info) != KEROSENE_OK || !info.alive) {
+                g_api->despawn(g_api->context, s.crew[c][i]);
+                s.crew[c][i] = KEROSENE_HANDLE_NONE;
+                continue;
+            }
+            Fighter f{};
+            f.h = s.crew[c][i];
+            f.faction = s.faction[c];
+            f.type = carCrewType(s.faction[c]);
+            f.alive = true;
+            f.configured = false;
+            f.accuracy = randomAccuracy();
+            f.hp = float(info.health);
+            f.pos = info.pos;
+            configureFighter(f);
+            armOrQueue(f.h, f.type);
+            if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;
+            g_fighters.push_back(f);
+            s.crew[c][i] = KEROSENE_HANDLE_NONE;  // the fighter list owns this ped from now on
+            ++added;
+            ++g_spawnedTotal;
+        }
+        removeMovingBlip(s, c);
+    }
+    s.crewConverted = true;
+    s.stage = MOVE_EMPTY;
+    s.stageTimer = 0.0;
+    g_movingConverted += added;
+    logf(KEROSENE_LOG_INFO, "moving skirmish %d: converted %d/%d crew into fighters", s.index, added, total);
+}
+
+// Despawn every tracked skirmish (unconverted crew, cars, blips) plus any spawn still queued, and clear the state.
+// Called from stopWar, onCleanNow, addonShutdown and on a teleport jump; converted crew are ordinary Fighters by
+// then and are handled by the normal cleanup paths.
+MovingCleanup releaseMovingSkirmishes(const char* why = "cleanup") {
+    MovingCleanup mc;
+    if (g_api) {
+        for (MovingSkirmish& s : g_moving) {
+            if (!s.used) continue;
+            for (int c = 0; c < 2; ++c) {
+                if (s.carPresent[c]) despawnMovingCar(s, c, why, &mc);
+                else if (removeMovingBlip(s, c)) ++mc.blips;
+            }
+            s = MovingSkirmish{};
+        }
+    } else {
+        for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
+    }
+    std::vector<MovingSpawnResult> queued;
+    {
+        std::lock_guard<std::mutex> lock(g_movingMutex);
+        queued.swap(g_movingQueue);
+        g_movingProbeQueue.clear();
+    }
+    for (MovingSpawnResult& r : queued) {
+        if (!g_api) continue;
+        for (int c = 0; c < 2; ++c) {
+            if (handleValid(r.veh[c])) {
+                g_api->despawn(g_api->context, r.veh[c]);
+                ++mc.vehicles;
+            }
+            for (int i = 0; i < kMovingCrewCap; ++i) {
+                if (handleValid(r.crew[c][i])) {
+                    g_api->despawn(g_api->context, r.crew[c][i]);
+                    ++mc.crew;
+                }
+            }
+        }
+    }
+    // Bump the generation so jobs still in flight from before the release are dropped by drainMoving without
+    // touching the counters; queued results were swapped out and despawned above. Counters restart from zero.
+    g_movingGen.fetch_add(1);
+    g_movingJobs = 0;
+    g_movingReserve = 0;
+    g_movingLimitHit = false;
+    g_movingProbeInFlight = false;
+    g_movingProbeDone = false;
+    g_movingProbeOk = false;
+    g_movingProbeVeh = KEROSENE_HANDLE_NONE;
+    g_movingProbeAt = -1e9;
+    return mc;
+}
+
+// Worker: land heuristic before rolling starts. A road node 15-95 m ahead at road level (within 8 m of the
+// vehicle) means the player is plausibly on a road; boats far from shore and aircraft in the air fail it.
+void movingProbeJob(void* user) {
+    MovingProbeCtx* ctx = static_cast<MovingProbeCtx*>(user);
+    if (!ctx) return;
+    const unsigned epoch = ctx->epoch;
+    const unsigned gen = ctx->gen;
+    const auto post = [ctx](bool ok) {
+        if (g_api && !g_cancelSpawn && ctx->epoch == g_warEpoch.load() && ctx->gen == g_movingGen.load()) {
+            MovingProbeResult r;
+            r.epoch = ctx->epoch;
+            r.gen = ctx->gen;
+            r.veh = ctx->veh;
+            r.ok = ok;
+            std::lock_guard<std::mutex> lock(g_movingMutex);
+            g_movingProbeQueue.push_back(r);
+        }
+        delete ctx;
+    };
+    if (g_cancelSpawn || epoch != g_warEpoch.load() || gen != g_movingGen.load()) {
+        delete ctx;
+        return;
+    }
+    if (!takeCarRoadBudget()) {
+        if (g_api->post_job(g_api->context, "Ped War: moving probe", movingProbeJob, ctx) == KEROSENE_OK) return;
+        post(false);
+        return;
+    }
+    KeroVec3 target{};
+    target.x = ctx->pos.x + ctx->dir.x * 80.f;
+    target.y = ctx->pos.y + ctx->dir.y * 80.f;
+    target.z = ctx->pos.z;
+    KeroVec3 node{};
+    float heading = 0.f;
+    bool ok = false;
+    if (g_api->road_node_toward(g_api->context, ctx->pos, target, 20.f, 80.f, &node, &heading) == KEROSENE_OK) {
+        const float dx = node.x - ctx->pos.x, dy = node.y - ctx->pos.y;
+        const float hd = std::sqrt(dx * dx + dy * dy);
+        ok = hd >= 15.f && hd <= 95.f && std::fabs(node.z - ctx->pos.z) <= 8.f;
+    }
+    (void)heading;
+    post(ok);
+}
+
+KeroVec3 rotHorizontal(const KeroVec3& d, float a) {
+    const float c = std::cos(a), s = std::sin(a);
+    KeroVec3 o{};
+    o.x = d.x * c - d.y * s;
+    o.y = d.x * s + d.y * c;
+    o.z = 0.f;
+    return o;
+}
+
+// Worker: one road query per tick budget (shared with the car jobs). Step 0 finds and reserves nodeA ahead of
+// the player; step 1 finds and reserves the rival node 8-20 m away and spawns one car per faction. Results are
+// posted to g_movingQueue and drained on the UI fiber by drainMoving().
+void movingSpawnJob(void* user) {
+    MovingSpawnCtx* ctx = static_cast<MovingSpawnCtx*>(user);
+    if (!ctx) return;
+    const unsigned epoch = ctx->epoch;
+    const unsigned gen = ctx->gen;
+    const auto pushResult = [ctx](bool ok, int reason, bool limit) {
+        MovingSpawnResult r;
+        r.epoch = ctx->epoch;
+        r.gen = ctx->gen;
+        r.ok = ok;
+        r.limit = limit;
+        r.failReason = reason;
+        r.reserved = ctx->crew * 2;
+        {
+            std::lock_guard<std::mutex> lock(g_movingMutex);
+            g_movingQueue.push_back(r);
+        }
+    };
+    const auto fail = [ctx, &pushResult](int reason, bool limit) {
+        pushResult(false, reason, limit);
+        delete ctx;
+    };
+    const auto repost = [ctx, &pushResult] {
+        if (g_api->post_job(g_api->context, "Ped War: moving skirmish", movingSpawnJob, ctx) != KEROSENE_OK) {
+            pushResult(false, 3, false);
+            delete ctx;
+        }
+    };
+    const auto stale = [epoch, gen] { return g_cancelSpawn || epoch != g_warEpoch.load() || gen != g_movingGen.load(); };
+    if (stale()) {
+        fail(0, false);
+        return;
+    }
+    if (!takeCarRoadBudget()) {
+        repost();
+        return;
+    }
+
+    if (ctx->step == 0) {
+        // First car's node: lead-40..lead+40 m ahead along the travel direction, nudged ±11/20 deg on retries.
+        static const float kOffsets[5] = {0.f, 0.20f, -0.20f, 0.35f, -0.35f};
+        const float off = kOffsets[clampInt(ctx->attempt, 0, 4)];
+        const KeroVec3 d = rotHorizontal(ctx->dir, off);
+        KeroVec3 target{};
+        target.x = ctx->origin.x + d.x * (ctx->lead + 40.f);
+        target.y = ctx->origin.y + d.y * (ctx->lead + 40.f);
+        target.z = ctx->origin.z;
+        KeroVec3 node{};
+        float heading = 0.f;
+        bool ok = false;
+        if (g_api->road_node_toward(g_api->context, ctx->origin, target, ctx->lead - 40.f, ctx->lead + 40.f, &node,
+                                    &heading) == KEROSENE_OK) {
+            const float dx = node.x - ctx->origin.x, dy = node.y - ctx->origin.y;
+            const float hd = std::sqrt(dx * dx + dy * dy);
+            const float dot = dx * ctx->dir.x + dy * ctx->dir.y;
+            // Reject the nearest-node fallback behind the vehicle and any node off road level.
+            ok = hd > 1.f && dot >= 0.3f * hd && hd >= ctx->lead - 50.f && hd <= ctx->lead + 50.f &&
+                 std::fabs(node.z - ctx->origin.z) <= 10.f;
+            if (ok && reserveCarNode(node)) {
+                ctx->nodeA = node;
+                ctx->headingA = heading;
+                ctx->step = 1;
+                ctx->attempt = 0;
+                repost();
+                return;
+            }
+        }
+        ++ctx->attempt;
+        if (ctx->attempt < 5 && !stale()) {
+            repost();
+            return;
+        }
+        fail(1, false);
+        return;
+    }
+
+    // Step 1: the rival node 8-20 m from nodeA, then spawn both cars.
+    static const float kRivalAngles[4] = {0.f, 0.6f, -0.6f, 1.2f};
+    {
+        const float a = kRivalAngles[clampInt(ctx->attempt, 0, 3)];
+        const KeroVec3 back = rotHorizontal(ctx->dir, a);
+        KeroVec3 toward{};
+        toward.x = ctx->nodeA.x - back.x * 20.f;
+        toward.y = ctx->nodeA.y - back.y * 20.f;
+        toward.z = ctx->nodeA.z;
+        KeroVec3 nodeB{};
+        float headingB = 0.f;
+        bool okB = false;
+        if (g_api->road_node_toward(g_api->context, ctx->nodeA, toward, 8.f, 20.f, &nodeB, &headingB) ==
+            KEROSENE_OK) {
+            const float dx = nodeB.x - ctx->nodeA.x, dy = nodeB.y - ctx->nodeA.y;
+            const float hd = std::sqrt(dx * dx + dy * dy);
+            // reserveCarNode keeps every car >= 8 m from the others, so the rival lands 8-20 m from nodeA.
+            okB = hd >= 7.f && hd <= 24.f && std::fabs(nodeB.z - ctx->nodeA.z) <= 6.f && reserveCarNode(nodeB);
+        }
+        if (!okB) {
+            ++ctx->attempt;
+            if (ctx->attempt < 4 && !stale()) {
+                repost();
+                return;
+            }
+            fail(2, false);
+            return;
+        }
+
+        KeroHandle veh[2]{};
+        KeroHandle peds[2][kMovingCrewCap]{};
+        int made[2] = {0, 0};
+        const KeroVec3 where[2] = {ctx->nodeA, nodeB};
+        const float heading[2] = {ctx->headingA, headingB};
+        const auto dropSpawned = [&veh, &peds](int upto) {
+            for (int k = 0; k <= upto; ++k) {
+                if (handleValid(veh[k])) g_api->despawn(g_api->context, veh[k]);
+                for (int i = 0; i < kMovingCrewCap; ++i)
+                    if (handleValid(peds[k][i])) g_api->despawn(g_api->context, peds[k][i]);
+            }
+        };
+        for (int c = 0; c < 2; ++c) {
+            if (stale()) {
+                dropSpawned(c - 1);
+                fail(0, false);
+                return;
+            }
+            const int type = carCrewType(ctx->faction[c]);
+            made[c] = int(g_api->spawn_vehicle_crew(g_api->context, ctx->model[c], where[c], heading[c], ctx->crew,
+                                                    crewCategory(type), &veh[c], peds[c], kMovingCrewCap));
+            if (made[c] <= 0 || !handleValid(veh[c])) {
+                const bool limit = made[c] == int(KEROSENE_LIMIT);
+                dropSpawned(c);
+                fail(3, limit);
+                return;
+            }
+        }
+        MovingSpawnResult r;
+        r.epoch = epoch;
+        r.gen = gen;
+        r.ok = true;
+        r.reserved = ctx->crew * 2;
+        r.ahead = dist3(ctx->nodeA, ctx->origin);
+        for (int c = 0; c < 2; ++c) {
+            r.faction[c] = ctx->faction[c];
+            r.model[c] = ctx->model[c];
+            std::snprintf(r.modelName[c], sizeof r.modelName[c], "%s", ctx->modelName[c]);
+            r.veh[c] = veh[c];
+            for (int i = 0; i < kMovingCrewCap; ++i) r.crew[c][i] = peds[c][i];
+            r.crewCount[c] = made[c] > kMovingCrewCap ? kMovingCrewCap : made[c];
+            r.pos[c] = where[c];
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_movingMutex);
+            g_movingQueue.push_back(r);
+        }
+        delete ctx;
+    }
+}
+
+// UI fiber: drain probe results and spawned skirmishes. The world Ped War list, blips, sides and arm queue are
+// only touched here.
+void drainMoving() {
+    std::vector<MovingSpawnResult> spawned;
+    std::vector<MovingProbeResult> probes;
+    {
+        std::lock_guard<std::mutex> lock(g_movingMutex);
+        if (!g_movingQueue.empty()) spawned.swap(g_movingQueue);
+        if (!g_movingProbeQueue.empty()) probes.swap(g_movingProbeQueue);
+    }
+    const unsigned epoch = g_warEpoch.load();
+    const unsigned gen = g_movingGen.load();
+    for (MovingProbeResult& p : probes) {
+        // Results from before a release (teleport/cleanup) carry an older generation: ignore them entirely so a
+        // new probe in flight is not cleared by an old result.
+        if (p.epoch != epoch || p.gen != gen) continue;
+        g_movingProbeInFlight = false;
+        if (handleValid(p.veh) && sameHandle(p.veh, g_movingProbeVeh)) {
+            g_movingProbeDone = true;
+            g_movingProbeOk = p.ok;
+            g_movingProbeAt = g_elapsed;
+        }
+    }
+    for (MovingSpawnResult& r : spawned) {
+        // Only jobs from the current war and the current moving generation own budget: a release (teleport,
+        // stopWar) already zeroed the counters and bumped g_movingGen, so stale results just drop their handles.
+        const bool current = r.epoch == epoch && r.gen == gen && g_warActive && !g_cancelSpawn;
+        if (current) {
+            g_movingJobs.fetch_sub(1);
+            g_movingReserve.fetch_sub(r.reserved);
+        }
+        if (!current || !r.ok || !g_api) {
+            if (g_api) {
+                for (int c = 0; c < 2; ++c) {
+                    if (handleValid(r.veh[c])) g_api->despawn(g_api->context, r.veh[c]);
+                    for (int i = 0; i < kMovingCrewCap; ++i)
+                        if (handleValid(r.crew[c][i])) g_api->despawn(g_api->context, r.crew[c][i]);
+                }
+            }
+            if (current) {
+                if (r.failReason == 1) {
+                    if (movingWarnDue(g_movingNoNodeAt)) logLine(KEROSENE_LOG_WARNING, "moving: no road node ahead");
+                } else if (r.failReason == 2) {
+                    if (movingWarnDue(g_movingRivalNodeAt))
+                        logLine(KEROSENE_LOG_WARNING, "moving: no road node 8-20 m from the first for the rival car");
+                } else if (r.failReason == 3) {
+                    if (r.limit) {
+                        if (!g_movingLimitHit.exchange(true)) {
+                            char usage[384];
+                            slotUsageText(usage, sizeof usage, true);
+                            logf(KEROSENE_LOG_WARNING,
+                                 "moving: Kerosene's vehicle or ped limit reached; skirmish skipped; %s", usage);
+                        }
+                    } else if (movingWarnDue(g_movingSpawnFailAt)) {
+                        logLine(KEROSENE_LOG_WARNING, "moving: skirmish spawn failed");
+                    }
+                }
+            }
+            continue;
+        }
+        int slot = -1;
+        for (int i = 0; i < kMovingMaxSkirmishes; ++i)
+            if (!g_moving[i].used) {
+                slot = i;
+                break;
+            }
+        if (slot < 0) {
+            // No free slot (the spawn gate counts used slots and jobs, so this should not happen): drop cleanly.
+            for (int c = 0; c < 2; ++c) {
+                if (handleValid(r.veh[c])) g_api->despawn(g_api->context, r.veh[c]);
+                for (int i = 0; i < kMovingCrewCap; ++i)
+                    if (handleValid(r.crew[c][i])) g_api->despawn(g_api->context, r.crew[c][i]);
+            }
+            continue;
+        }
+        MovingSkirmish& s = g_moving[slot];
+        s = MovingSkirmish{};
+        s.used = true;
+        s.index = ++g_movingSerial;
+        s.stage = MOVE_SETTLE;
+        s.ahead = r.ahead;
+        for (int c = 0; c < 2; ++c) {
+            s.faction[c] = r.faction[c];
+            s.model[c] = r.model[c];
+            std::snprintf(s.modelName[c], sizeof s.modelName[c], "%s", r.modelName[c]);
+            s.veh[c] = r.veh[c];
+            s.carPresent[c] = handleValid(r.veh[c]);
+            s.pos[c] = r.pos[c];
+            s.crewCount[c] = r.crewCount[c];
+            for (int i = 0; i < kMovingCrewCap; ++i) s.crew[c][i] = r.crew[c][i];
+            if (handleValid(s.veh[c])) g_api->vehicle_prepare(g_api->context, s.veh[c]);
+            // Crew get side, combat style, accuracy and the heavy loadout now, like drainCars. Moving skirmishes
+            // never spawn during a police truce, so they never take a holdout side.
+            for (int i = 0; i < s.crewCount[c] && i < kMovingCrewCap; ++i) {
+                if (!handleValid(s.crew[c][i])) continue;
+                const uint32_t side = fighterSideFor(s.faction[c], false);
+                if (side) g_api->ped_set_side(g_api->context, s.crew[c][i], side);
+                g_api->ped_combat_style(g_api->context, s.crew[c][i], combatPreset());
+                if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, s.crew[c][i], randomAccuracy());
+                armOrQueue(s.crew[c][i], carCrewType(s.faction[c]));
+            }
+            attachMovingBlip(s, c);
+        }
+        ++g_movingSent;
+        if (std::strcmp(s.modelName[0], s.modelName[1]) == 0)
+            logf(KEROSENE_LOG_INFO,
+                 "moving skirmish %d: %s x2 (faction %d vs %d, crew %d each) ahead %.0f m on road node", s.index,
+                 s.modelName[0], s.faction[0], s.faction[1], kMovingCrewPerCar, double(s.ahead));
+        else
+            logf(KEROSENE_LOG_INFO,
+                 "moving skirmish %d: %s + %s (faction %d vs %d, crew %d each) ahead %.0f m on road node", s.index,
+                 s.modelName[0], s.modelName[1], s.faction[0], s.faction[1], kMovingCrewPerCar, double(s.ahead));
+    }
+}
+
+void endMovingRolling(const char* why) {
+    if (!g_movingRolling) return;
+    g_movingRolling = false;
+    g_movingFastSec = 0.0;
+    g_movingSlowSec = 0.0;
+    logf(KEROSENE_LOG_INFO, "moving war off (%s)", why);
+}
+
+// Pick two rival factions with plans: fewest alive first, rotated on ties and avoiding the last pair when another
+// rival pair exists (four factions alternate between pairs over the drive).
+bool pickMovingPair(int* outA, int* outB) {
+    int cand[kMaxFactions];
+    int n = 0;
+    for (int i = 0; i < g_planCount && i < kMaxFactions; ++i)
+        if (g_plans[i].type != FT_ANIMAL) cand[n++] = i;
+    if (n < 2) return false;
+    const int start = n > 0 ? g_movingPairCursor % n : 0;
+    int anyPair[2] = {-1, -1}, altPair[2] = {-1, -1};
+    long anyScore = 0, altScore = 0;
+    for (int ii = 0; ii < n; ++ii) {
+        for (int jj = ii + 1; jj < n; ++jj) {
+            const int a = cand[(start + ii) % n];
+            const int b = cand[(start + jj) % n];
+            if (!areEnemies(a, b)) continue;
+            const long score = long(factionAlive(a)) + long(factionAlive(b));
+            if (anyPair[0] < 0 || score < anyScore) {
+                anyPair[0] = a;
+                anyPair[1] = b;
+                anyScore = score;
+            }
+            const bool last = (a == g_movingLastPair[0] && b == g_movingLastPair[1]) ||
+                              (a == g_movingLastPair[1] && b == g_movingLastPair[0]);
+            if (!last && (altPair[0] < 0 || score < altScore)) {
+                altPair[0] = a;
+                altPair[1] = b;
+                altScore = score;
+            }
+        }
+    }
+    if (anyPair[0] < 0) return false;
+    const int* pick = altPair[0] >= 0 ? altPair : anyPair;
+    *outA = pick[0];
+    *outB = pick[1];
+    g_movingLastPair[0] = pick[0];
+    g_movingLastPair[1] = pick[1];
+    ++g_movingPairCursor;
+    (void)anyScore;
+    (void)altScore;
+    return true;
+}
+
+// Tick the skirmish lifecycles: unload at ~1.4 s, convert crew to Fighters ~2 s later, then keep the empty cars
+// as props until destroyed, far behind the player or aged out.
+void updateMovingSkirmishes(double dt, const KeroVec3& playerPos, bool havePlayerPos) {
+    for (int k = 0; k < kMovingMaxSkirmishes; ++k) {
+        MovingSkirmish& s = g_moving[k];
+        if (!s.used) continue;
+        s.age += dt;
+        s.stageTimer += dt;
+        s.watchTimer += dt;
+        if (!s.crewConverted) {
+            if (s.stage == MOVE_SETTLE && s.stageTimer >= kMovingUnloadAt) {
+                int ordered = 0, cars = 0;
+                for (int c = 0; c < 2; ++c) {
+                    if (!s.carPresent[c]) continue;
+                    ++cars;
+                    const int32_t n = g_api->vehicle_unload(g_api->context, s.veh[c], 0);
+                    if (n < 0)
+                        logf(KEROSENE_LOG_WARNING, "moving skirmish %d: car %d unload refused (%d)", s.index, c,
+                             int(n));
+                    else
+                        ++ordered;
+                }
+                s.stage = MOVE_WAIT_CONVERT;
+                s.stageTimer = 0.0;
+                logf(KEROSENE_LOG_INFO, "moving skirmish %d: unload ordered (%d/%d cars)", s.index, ordered, cars);
+            } else if (s.stage == MOVE_WAIT_CONVERT && s.stageTimer >= kMovingConvertAfter) {
+                convertMovingCrew(s);
+            }
+        }
+        if (s.watchTimer >= kMovingWatch) {
+            s.watchTimer = 0.0;
+            for (int c = 0; c < 2; ++c) {
+                if (!s.carPresent[c]) continue;
+                KeroVehicleInfoV1 vi{};
+                vi.size = sizeof vi;
+                if (g_api->vehicle_info(g_api->context, s.veh[c], &vi) != KEROSENE_OK || !vi.exists ||
+                    (vi.health >= 0.f && vi.health <= 0.f)) {
+                    despawnMovingCar(s, c, "destroyed", nullptr);
+                    continue;
+                }
+                s.pos[c] = vi.pos;
+                if (!havePlayerPos) continue;
+                const float d = dist3(s.pos[c], playerPos);
+                if (d > kMovingBehind) despawnMovingCar(s, c, "behind", nullptr);
+                else if (s.age >= kMovingMaxAge && d > kMovingOldDistance)
+                    despawnMovingCar(s, c, "aged out", nullptr);
+            }
+        }
+        if (s.crewConverted && !s.carPresent[0] && !s.carPresent[1]) {
+            logf(KEROSENE_LOG_INFO, "moving skirmish %d: done", s.index);
+            s = MovingSkirmish{};
+        }
+    }
+}
+
+// Called every UI tick from tickWar while the war runs. Detects driving, drives the rolling state machine and
+// posts skirmish jobs; skirmish lifecycles keep ticking even after rolling stops.
+void updateMoving(double dt) {
+    if (!g_warMoving) return;
+    KeroVec3 playerPos = g_zoneCentre;
+    const bool havePlayerPos = g_api->player_pos(g_api->context, &playerPos) == KEROSENE_OK;
+    const bool apiOk = hasMovingWarApi();
+    const bool follow = g_zoneMode == 1;
+
+    // ---- detection: player ped -> vehicle ----
+    KeroHandle veh = KEROSENE_HANDLE_NONE;
+    KeroVec3 vehPos{};
+    float vehSpeed = 0.f;
+    float vehHeading = 0.f;
+    bool inVehicle = false;
+    if (apiOk) {
+        if (!g_havePlayer) {
+            g_movingPlayerTimer += dt;
+            if (g_movingPlayerTimer >= 1.0) {
+                g_movingPlayerTimer = 0.0;
+                g_havePlayer = findPlayer(&g_player);
+            }
+        }
+        if (g_havePlayer) {
+            KeroPedInfoV1 pi{};
+            pi.size = sizeof pi;
+            if (g_api->ped_info(g_api->context, g_player, &pi) == KEROSENE_OK && pi.alive && pi.in_vehicle &&
+                handleValid(pi.vehicle)) {
+                KeroVehicleInfoV1 vi{};
+                vi.size = sizeof vi;
+                if (g_api->vehicle_info(g_api->context, pi.vehicle, &vi) == KEROSENE_OK && vi.exists &&
+                    !(vi.health >= 0.f && vi.health <= 0.f)) {
+                    veh = pi.vehicle;
+                    vehPos = vi.pos;
+                    vehSpeed = vi.speed;
+                    vehHeading = vi.heading;
+                    inVehicle = true;
+                }
+            }
+        }
+    }
+    if (!inVehicle) {
+        if (g_movingRolling) endMovingRolling(apiOk ? "player left the vehicle" : "vehicle API missing");
+        g_movingFastSec = 0.0;
+        g_movingSlowSec = 0.0;
+        g_movingHaveSample = false;
+        g_movingHaveTickPos = false;
+        g_movingProbeDone = false;
+        updateMovingSkirmishes(dt, playerPos, havePlayerPos);
+        return;
+    }
+    if (!follow && g_movingRolling) endMovingRolling("fixed zone mode");
+
+    // Distance moved this tick (a jump is ignored as travel).
+    float tickDist = 0.f;
+    if (g_movingHaveTickPos) {
+        const float dx = vehPos.x - g_movingLastTickPos.x, dy = vehPos.y - g_movingLastTickPos.y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        if (d < 50.f) tickDist = d;
+    }
+    g_movingHaveTickPos = true;
+    g_movingLastTickPos = vehPos;
+
+    // Travel direction from samples (time, pos): the delta when the vehicle moved > 2 m since the last sample;
+    // otherwise the last usable direction, seeded from vehicle_info heading (documented in degrees).
+    bool teleport = false;
+    g_movingSampleTimer += dt;
+    if (g_movingSampleTimer >= kMovingSampleEvery) {
+        if (g_movingHaveSample) {
+            const double sdt = g_elapsed - g_movingSampleTime;
+            const float sx = vehPos.x - g_movingSamplePos.x, sy = vehPos.y - g_movingSamplePos.y;
+            const float sh = std::sqrt(sx * sx + sy * sy);
+            if (sdt <= 0.6 && dist3(vehPos, g_movingSamplePos) > kMovingTeleportJump) {
+                teleport = true;
+            } else if (sh > 2.f) {
+                g_movingDir.x = sx / sh;
+                g_movingDir.y = sy / sh;
+                g_movingDir.z = 0.f;
+                g_movingHaveDir = true;
+            }
+        }
+        g_movingSampleTimer = 0.0;
+        g_movingSampleTime = g_elapsed;
+        g_movingSamplePos = vehPos;
+        g_movingHaveSample = true;
+        if (!g_movingHaveDir) {
+            const float rad = vehHeading * (kPi / 180.f);
+            const float c = std::cos(rad), s = std::sin(rad);
+            if (std::fabs(c) + std::fabs(s) > 0.001f) {
+                g_movingDir.x = c;
+                g_movingDir.y = s;
+                g_movingDir.z = 0.f;
+                g_movingHaveDir = true;
+            }
+        }
+    }
+    if (teleport) {
+        // Teleport / discontinuity: forget the rolling stretch and everything it spawned in the old place.
+        if (g_movingRolling) endMovingRolling("teleport");
+        const MovingCleanup mc = releaseMovingSkirmishes("teleport");
+        (void)mc;
+        g_movingFastSec = 0.0;
+        g_movingSlowSec = 0.0;
+        g_movingHaveDir = false;
+        updateMovingSkirmishes(dt, playerPos, havePlayerPos);
+        return;
+    }
+
+    // Speed holds: >= 12 m/s for 2.5 s to start; < 4 m/s for 3 s while rolling to stop.
+    if (vehSpeed >= kMovingStartSpeed) {
+        g_movingFastSec += dt;
+        g_movingSlowSec = 0.0;
+    } else {
+        g_movingFastSec = 0.0;
+        if (vehSpeed >= kMovingStopSpeed) g_movingSlowSec = 0.0;
+        else if (g_movingRolling) g_movingSlowSec += dt;
+    }
+
+    // Consume a land-probe result.
+    if (g_movingProbeDone) {
+        const bool fresh = g_elapsed - g_movingProbeAt <= 0.6;
+        const bool sameVeh = sameHandle(g_movingProbeVeh, veh);
+        if (!fresh || g_movingRolling || !follow || !sameVeh || g_movingFastSec < kMovingStartHold - 0.01) {
+            if (!g_movingProbeOk && fresh && !g_movingRolling && follow) {
+                g_movingFastSec = 0.0;
+                if (movingWarnDue(g_movingLandAt, 30.0))
+                    logLine(KEROSENE_LOG_INFO, "moving: land check failed (not on a road), holding off");
+            }
+            g_movingProbeDone = false;
+        } else if (g_movingProbeOk) {
+            g_movingProbeDone = false;
+            g_movingRolling = true;
+            g_movingSlowSec = 0.0;
+            g_movingSinceLastTime = 0.0;
+            g_movingSinceLastDist = 0.f;
+            g_movingLogTimer = 0.0;
+            logf(KEROSENE_LOG_INFO, "moving war: rolling at %.0f m/s", double(vehSpeed));
+        } else {
+            g_movingProbeDone = false;
+            g_movingFastSec = 0.0;
+            if (movingWarnDue(g_movingLandAt, 30.0))
+                logLine(KEROSENE_LOG_INFO, "moving: land check failed (not on a road), holding off");
+        }
+    }
+
+    // Start a land probe once the speed has been held long enough (one probe at a time).
+    if (!g_movingRolling && follow && g_movingFastSec >= kMovingStartHold && g_movingHaveDir &&
+        !g_movingProbeInFlight && !g_movingProbeDone) {
+        MovingProbeCtx* ctx = new MovingProbeCtx;
+        ctx->epoch = g_warEpoch.load();
+        ctx->gen = g_movingGen.load();
+        ctx->veh = veh;
+        ctx->pos = vehPos;
+        ctx->dir = g_movingDir;
+        g_movingProbeInFlight = true;
+        g_movingProbeVeh = veh;
+        if (g_api->post_job(g_api->context, "Ped War: moving probe", movingProbeJob, ctx) != KEROSENE_OK) {
+            delete ctx;
+            g_movingProbeInFlight = false;
+            g_movingFastSec = 0.0;
+        }
+    }
+
+    if (g_movingRolling && g_movingSlowSec >= kMovingStopHold) endMovingRolling("slow");
+
+    // ---- rolling: spawn skirmishes when due and the budget allows ----
+    if (g_movingRolling) {
+        g_movingSinceLastTime += dt;
+        g_movingSinceLastDist += tickDist;
+        g_movingLogTimer += dt;
+        if (g_movingLogTimer >= 5.0) {
+            g_movingLogTimer = 0.0;
+            logf(KEROSENE_LOG_INFO, "moving: speed %.0f m/s, skirmishes %d, sent %d", double(vehSpeed),
+                 movingActiveSkirmishes(), g_movingSent);
+        }
+        const bool due = g_movingSinceLastTime >= double(g_warMovingSpacing) ||
+                         g_movingSinceLastDist >= float(g_warMovingSpacing) * kMovingDistPerSec;
+        if (due && !g_truceActive && g_movingHaveDir &&
+            movingUsedSlots() + std::max(0, g_movingJobs.load()) < kMovingMaxSkirmishes) {
+            const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+            const int room = cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
+                             transportCrewPending() - movingCrewPending();
+            const int vehs = totalWorldVehicles();
+            int fa = -1, fb = -1;
+            if (room < 2 * kMovingCrewPerCar) {
+                if (movingWarnDue(g_movingBudgetAt))
+                    logf(KEROSENE_LOG_INFO, "moving: skirmish skipped, ped budget (%d/%d)", ownedPedCount(), cap);
+            } else if (vehs + 2 > kVehicleHardCap) {
+                if (movingWarnDue(g_movingVehLimitAt))
+                    logf(KEROSENE_LOG_INFO, "moving: skirmish skipped, vehicle limit (%d/%d)", vehs, kVehicleHardCap);
+            } else if (!pickMovingPair(&fa, &fb)) {
+                if (movingWarnDue(g_movingNoPairAt))
+                    logLine(KEROSENE_LOG_INFO, "moving: skirmish skipped, no rival faction pair");
+            } else {
+                MovingSpawnCtx* ctx = new MovingSpawnCtx;
+                ctx->epoch = g_warEpoch.load();
+                ctx->gen = g_movingGen.load();
+                ctx->origin = vehPos;
+                ctx->dir = g_movingDir;
+                ctx->lead = float(g_warMovingLead);
+                ctx->faction[0] = fa;
+                ctx->faction[1] = fb;
+                const int tier = factionTier();
+                for (int c = 0; c < 2; ++c) {
+                    const int type = g_plans[ctx->faction[c]].type;
+                    int count = 0;
+                    const char* const* table = tierCarTable(type, tier, &count);
+                    const char* name = count > 0 ? table[g_movingCarStyle[ctx->faction[c] % kSideCount]++ % count]
+                                                 : "emperor";
+                    ctx->model[c] = carModelKey(type, name);
+                    std::snprintf(ctx->modelName[c], sizeof ctx->modelName[c], "%s", name);
+                }
+                ctx->crew = kMovingCrewPerCar;
+                ctx->seed = g_warEpoch.load() * 1301u + unsigned(g_movingSent + 1);
+                ctx->attempt = 0;
+                ctx->step = 0;
+                g_movingSinceLastTime = 0.0;
+                g_movingSinceLastDist = 0.f;
+                g_movingJobs.fetch_add(1);
+                g_movingReserve.fetch_add(2 * kMovingCrewPerCar);
+                if (g_api->post_job(g_api->context, "Ped War: moving skirmish", movingSpawnJob, ctx) != KEROSENE_OK) {
+                    g_movingJobs.fetch_sub(1);
+                    g_movingReserve.fetch_sub(2 * kMovingCrewPerCar);
+                    delete ctx;
+                    logLine(KEROSENE_LOG_WARNING, "moving: skirmish job not queued.");
+                }
+            }
+        }
+    }
+
+    updateMovingSkirmishes(dt, playerPos, havePlayerPos);
+}
+
 void updateCarWaves(double dt) {
+    if (movingRollingActive()) return;  // 0.5.7: rolling moving war pauses car and transport waves
     const bool anyTransport =
         g_trBoatWaves || g_trDropWaves || g_trPlaneWaves || g_trTrainWaves;
     if ((!g_carWaves && !anyTransport) || !hasCars()) return;
@@ -4377,16 +5388,14 @@ void updateCarWaves(double dt) {
     // shares Kerosene's 12-vehicle world limit; when either bound is hit the oldest cover car makes room.
     const int activeCars = activeCarCount() + std::max(0, g_carJobs.load());
     const int coverCars = coverCarCount();
-    int totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
-                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+    int totalVeh = totalWorldVehicles();
     if (coverCars >= kCoverCarCap) {
         retireOldestCover("cover cap");
-        totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
-                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+        totalVeh = totalWorldVehicles();
     }
     const int slots = std::max(0, maxCars - activeCars);
-    const int room =
-        cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
+    const int room = cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending() -
+                     movingCrewPending();
     int cars = std::min(g_carsPerWave, slots);
     cars = std::min(cars, room / std::max(1, g_crewPerCar));
     if (!g_carWaves) cars = 0;  // a transport-only wave brings no cars
@@ -4526,16 +5535,15 @@ void updateAirWaves(double dt) {
         return;
     }
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
-    const int room =
-        cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending();
+    const int room = cap - ownedPedCount() - carCrewPending() - airCrewPending() - transportCrewPending() -
+                     movingCrewPending();
     if (room < kAirCrewWanted) {
         char usage[320];
         slotUsageText(usage, sizeof usage);
         logf(KEROSENE_LOG_INFO, "air wave skipped: ped budget (%d/%d); %s", ownedPedCount(), cap, usage);
         return;
     }
-    int totalVeh = int(g_cars.size()) + std::max(0, g_carJobs.load()) + int(g_aircraft.size()) +
-                   std::max(0, g_airJobs.load()) + int(g_transports.size()) + std::max(0, g_trJobs.load());
+    int totalVeh = totalWorldVehicles();
     if (totalVeh >= kVehicleHardCap && !retireOldestCover("vehicle limit 12/12")) {
         logf(KEROSENE_LOG_INFO, "air wave skipped: vehicle limit (%d/%d)", totalVeh, kVehicleHardCap);
         return;
@@ -4836,7 +5844,8 @@ void updateAntiAir() {
 void startWar() {
     if (!g_world) return;
     // A start while one runs is a restart: tear the old war (and its in-flight spawns and cars) down first.
-    if (g_warActive || ownedPedCount() > 0 || !g_cars.empty() || !g_aircraft.empty() || !g_transports.empty())
+    if (g_warActive || ownedPedCount() > 0 || !g_cars.empty() || !g_aircraft.empty() || !g_transports.empty() ||
+        movingUsedSlots() > 0 || g_movingJobs.load() > 0)
         stopWar("War restarted.");
     if (!g_sidesMade) makeSides();
     bool sidesOk = true;
@@ -4856,6 +5865,10 @@ void startWar() {
     g_warSerial++;
     g_rndState = unsigned(std::time(nullptr)) ^ unsigned(g_warSerial * 2654435761u);
     buildPlans();
+    // 0.5.7 moving war: snapshot the live settings for this war (Follow mode itself is checked live each tick).
+    g_warMoving = g_movingWar != 0 && hasMovingWarApi();
+    g_warMovingSpacing = kMovingSpacingChoices[clampInt(g_movingSpacingIdx, 0, 2)];
+    g_warMovingLead = kMovingLeadChoices[clampInt(g_movingLeadIdx, 0, 2)];
     // 0.5.6 police truce: snapshot the live settings for this war. Only gang-vs-gang wars qualify: no FT_LAW plan
     // (formation 1 Gangs vs Police has one and never qualifies), at least two FT_GANG/FT_LOCAL factions, and the
     // adopt/release API present.
@@ -4947,6 +5960,39 @@ void startWar() {
     g_carWavesSent = 0;
     g_carTimer = 0.0;
     g_carLimitHit = false;
+    // 0.5.7 moving war: fresh runtime state per war; only the snapshot above feeds it.
+    for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
+    {
+        std::lock_guard<std::mutex> lock(g_movingMutex);
+        g_movingQueue.clear();
+        g_movingProbeQueue.clear();
+    }
+    g_movingJobs = 0;
+    g_movingReserve = 0;
+    g_movingLimitHit = false;
+    g_movingRolling = false;
+    g_movingFastSec = g_movingSlowSec = 0.0;
+    g_movingSampleTimer = 0.0;
+    g_movingHaveSample = false;
+    g_movingHaveDir = false;
+    g_movingDir = KeroVec3{};
+    g_movingProbeInFlight = false;
+    g_movingProbeDone = false;
+    g_movingProbeOk = false;
+    g_movingProbeVeh = KEROSENE_HANDLE_NONE;
+    g_movingProbeAt = -1e9;
+    g_movingPlayerTimer = 0.0;
+    g_movingHaveTickPos = false;
+    g_movingSinceLastTime = 0.0;
+    g_movingSinceLastDist = 0.f;
+    g_movingLogTimer = 0.0;
+    g_movingNoNodeAt = g_movingRivalNodeAt = g_movingBudgetAt = -1e9;
+    g_movingVehLimitAt = g_movingSpawnFailAt = g_movingLandAt = g_movingNoPairAt = -1e9;
+    g_movingSerial = 0;
+    g_movingSent = g_movingConverted = g_movingCarsGone = 0;
+    g_movingLastPair[0] = g_movingLastPair[1] = -1;
+    g_movingPairCursor = 0;
+    for (int i = 0; i < kSideCount; ++i) g_movingCarStyle[i] = 0;
     // 0.5.0 ambient recruits are per war too.
     g_recruitsAdopted = g_recruitsReleased = g_recruitsDied = 0;
     g_recruitAdoptedHandles.clear();
@@ -5108,6 +6154,13 @@ void startWar() {
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
          g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
          g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
+    if (g_warMoving)
+        logf(KEROSENE_LOG_INFO, "moving war on (follow mode only, spacing %d s or %d m, lead %d m)",
+             g_warMovingSpacing, g_warMovingSpacing * int(kMovingDistPerSec), g_warMovingLead);
+    else if (g_movingWar)
+        logLine(KEROSENE_LOG_INFO, "moving war off (vehicle World API missing)");
+    else
+        logLine(KEROSENE_LOG_INFO, "moving war off");
     logf(KEROSENE_LOG_INFO, "escalation %s (step %d min, tier %d->%d, upgrade %s, aircraft %s)",
          g_escalation ? "on" : "off", g_escStepMin, g_escStartTier, g_escMaxTier,
          g_escUpgrade ? "on" : "off", g_escAircraft ? "on" : "off");
@@ -5169,7 +6222,8 @@ void startWar() {
 }
 
 void stopWar(const char* reason) {
-    if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty() && g_transports.empty()) {
+    if (!g_warActive && ownedPedCount() == 0 && g_cars.empty() && g_aircraft.empty() && g_transports.empty() &&
+        movingUsedSlots() == 0 && g_movingJobs.load() <= 0) {
         // Even an idle stop reports the (empty) cleanup, so every stop path has the same confirmation line.
         logf(KEROSENE_LOG_INFO, "cleanup removed 0 peds, 0 cars, 0 aircraft, 0 blips, 0 sides reset");
         logf(KEROSENE_LOG_INFO, "cleanup also removed 0 transport vehicle(s)");
@@ -5216,6 +6270,9 @@ void stopWar(const char* reason) {
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
     const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
     const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
+    const bool movingOn = g_warMoving;            // 0.5.7: per-war snapshot for the moving summary line
+    const int movingSent = g_movingSent, movingConverted = g_movingConverted;
+    const int movingCarsBefore = g_movingCarsGone;
 
     g_warActive = false;
     g_cancelSpawn = true;
@@ -5245,12 +6302,17 @@ void stopWar(const char* reason) {
     }
     // Cars go on every stop path too; despawn evicts whoever is still inside.
     int carBlips = 0;
-    const int cars = cleanupCars(&carBlips);
+    int cars = cleanupCars(&carBlips);
     blips += carBlips;
     int airBlips = 0;
     const int aircraft = cleanupAircraft(&airBlips);
     blips += airBlips;
     const int transportVeh = cleanupTransports();
+    // 0.5.7 moving war: unconverted skirmish crew, tracked skirmish cars and queued spawns go here, before the
+    // fighter cleanup; converted crew are ordinary Fighters in g_fighters and leave through doomed below.
+    const MovingCleanup movingCleanup = releaseMovingSkirmishes("war stopped");
+    cars += movingCleanup.vehicles;
+    blips += movingCleanup.blips;
 
     std::vector<Fighter> doomed;
     doomed.swap(g_fighters);
@@ -5298,6 +6360,10 @@ void stopWar(const char* reason) {
             logf(KEROSENE_LOG_INFO, "transport %s: sent %d, arrived %d, unloaded %d, gave up %d, fall deaths %d",
                  transportName(i), trSent[i], trArrived[i], trUnloaded[i], trGaveUp[i], trFall[i]);
     }
+    // 0.5.7 moving war summary (per-war snapshot): only when Moving war was on for this war.
+    if (movingOn)
+        logf(KEROSENE_LOG_INFO, "moving skirmishes sent %d, crews converted %d, cars despawned %d", movingSent,
+             movingConverted, movingCarsBefore + movingCleanup.vehicles);
     // 0.5.3: per-war snapshot (g_warEscalation), not the live menu toggle: W5 had escalation on during the war,
     // was switched off before stopping, and lost its escalation summary line.
     if (g_warEscalation)
@@ -5937,6 +7003,7 @@ void pursuitPass(double dt) {
 
 void updateWaves(double dt) {
     if (!g_waves) return;
+    if (movingRollingActive()) return;  // 0.5.7: rolling moving war pauses foot waves
     // 0.5.3: hitting Kerosene's ped limit only ended that wave; the next interval retries (the old permanent
     // g_spawnLimitHit return here deadlocked Endless wars with one faction at 0 alive).
     g_waveTimer += dt;
@@ -5946,8 +7013,9 @@ void updateWaves(double dt) {
     const int alive = aliveWithin(1.5f);
     const int owned = ownedPedCount();  // live owned peds; dead ones are despawned a few seconds after death
     const int roomWave = g_effectiveMaxAlive - alive;
-    // Car, air and transport crews still seated hold ped slots too (0.5.2).
-    const int roomTotal = g_effectiveCap - owned - carCrewPending() - airCrewPending() - transportCrewPending();
+    // Car, air, transport and moving-war crews still seated hold ped slots too (0.5.2, 0.5.7).
+    const int roomTotal = g_effectiveCap - owned - carCrewPending() - airCrewPending() - transportCrewPending() -
+                          movingCrewPending();
     int count = std::min(g_waveSize, std::min(roomWave, roomTotal));
     if (count <= 0) {
         if (!g_waveSkipLogged || g_elapsed - g_slotLogTimer >= 30.0) {
@@ -6841,6 +7909,7 @@ void tickWar(double dt) {
                  double(playerAt.y), double(playerAt.z), double(dist3(playerAt, g_zoneCentre)));
     }
 
+    updateMoving(dt);  // 0.5.7: rolling detection, skirmish lifecycle and spawn posts (before the wave gates)
     updateEscalation();
     pumpArmQueue();
     updateWaves(dt);
@@ -6988,9 +8057,11 @@ void KEROSENE_CALL onCleanNow(void*) {
     const int aircraft = cleanupAircraft(&airBlips);
     blips += airBlips;
     const int transportVeh = cleanupTransports();
+    // 0.5.7 moving war: tracked skirmish cars, unconverted crew and queued spawns, before the fighter cleanup.
+    const MovingCleanup movingCleanup = releaseMovingSkirmishes("cleanup");
     cleanupNow(leftovers);
-    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds, cars,
-         aircraft, blips, sides);
+    logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds,
+         cars + movingCleanup.vehicles, aircraft, blips + movingCleanup.blips, sides);
     logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
     note("Ped War: cleanup done.");
 }
@@ -7019,6 +8090,10 @@ void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = cla
 void KEROSENE_CALL onPoliceTruce(void*, int32_t value) { g_policeTruce = value ? 1 : 0; }
 void KEROSENE_CALL onPoliceNeeded(void*, int32_t value) { g_policeNeededIdx = clampInt(value, 0, 3); }
 void KEROSENE_CALL onTruceHoldouts(void*, int32_t value) { g_truceHoldoutIdx = clampInt(value, 0, 3); }
+// 0.5.7 moving war rows (snapshotted in startWar, so changes take effect next war).
+void KEROSENE_CALL onMovingWar(void*, int32_t value) { g_movingWar = value ? 1 : 0; }
+void KEROSENE_CALL onMovingSpacing(void*, int32_t value) { g_movingSpacingIdx = clampInt(value, 0, 2); }
+void KEROSENE_CALL onMovingLead(void*, int32_t value) { g_movingLeadIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
 // 0.5.5 finite ammo rows. 0.5.5 review (M2): the settings are frozen for a war (snapshot in startWar), so
 // changing Finite Ammo, Ammo per Fighter or When Empty mid-war takes effect next war; nothing in a running war
@@ -7120,6 +8195,8 @@ const char* const kAmmoEmptyOptions[] = {"Melee", "Retreat", "Resupply at anchor
 // 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 4 and 4).
 const char* const kPoliceNeededOptions[] = {"2 police", "4 police", "6 police", "8 police"};
 const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
+const char* const kMovingSpacingOptions[] = {"15 s", "20 s", "30 s"};
+const char* const kMovingLeadOptions[] = {"140 m", "180 m", "220 m"};
 
 void buildMenus() {
     void* ctx = g_api->context;
@@ -7211,6 +8288,17 @@ void buildMenus() {
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce holdouts",
                                  "Share of each gang that keeps fighting during a truce. Takes effect next war.",
                                  kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
+        // 0.5.7 moving war: saved rows, snapshotted at startWar. Follow-player mode only; Fixed mode does nothing.
+        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Moving war",
+                                   "Follow mode only: while you drive, rival cars and crews clash on the road ahead "
+                                   "(foot, car and transport waves pause). Takes effect next war.",
+                                   g_movingWar, onMovingWar, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Skirmish spacing",
+                                 "Seconds (or distance driven) between rolling skirmishes. Takes effect next war.",
+                                 kMovingSpacingOptions, 3, g_movingSpacingIdx, onMovingSpacing, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Skirmish lead",
+                                 "How far ahead of your vehicle skirmishes spawn. Takes effect next war.",
+                                 kMovingLeadOptions, 3, g_movingLeadIdx, onMovingLead, nullptr));
     }
 
     if (g_combatMenu) {
@@ -7404,6 +8492,36 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_warPoliceTruce = false;
     g_warTruceNeed = 4;
     g_warTruceHoldoutPct = 25;
+    // 0.5.7 moving war runtime state starts clean; the saved settings are clamped below.
+    for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
+    {
+        std::lock_guard<std::mutex> lock(g_movingMutex);
+        g_movingQueue.clear();
+        g_movingProbeQueue.clear();
+    }
+    g_movingJobs = 0;
+    g_movingReserve = 0;
+    g_movingLimitHit = false;
+    g_warMoving = false;
+    g_warMovingSpacing = 20;
+    g_warMovingLead = 180;
+    g_movingRolling = false;
+    g_movingFastSec = g_movingSlowSec = 0.0;
+    g_movingHaveSample = false;
+    g_movingHaveDir = false;
+    g_movingProbeInFlight = false;
+    g_movingProbeDone = false;
+    g_movingProbeOk = false;
+    g_movingProbeVeh = KEROSENE_HANDLE_NONE;
+    g_movingHaveTickPos = false;
+    g_movingSerial = 0;
+    g_movingSent = g_movingConverted = g_movingCarsGone = 0;
+    g_movingLastPair[0] = g_movingLastPair[1] = -1;
+    g_movingPairCursor = 0;
+    for (int i = 0; i < kSideCount; ++i) g_movingCarStyle[i] = 0;
+    g_movingNoNodeAt = g_movingRivalNodeAt = g_movingBudgetAt = -1e9;
+    g_movingVehLimitAt = g_movingSpawnFailAt = g_movingLandAt = g_movingNoPairAt = -1e9;
+    g_movingProbeAt = -1e9;
     g_world = hasWorld(api);
 
     if (!KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_info) ||
@@ -7440,6 +8558,10 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_policeTruce = g_policeTruce ? 1 : 0;
     g_policeNeededIdx = clampInt(g_policeNeededIdx, 0, 3);
     g_truceHoldoutIdx = clampInt(g_truceHoldoutIdx, 0, 3);
+    // 0.5.7 moving war: clamp the saved values (indices into kMovingSpacingChoices / kMovingLeadChoices).
+    g_movingWar = g_movingWar ? 1 : 0;
+    g_movingSpacingIdx = clampInt(g_movingSpacingIdx, 0, 2);
+    g_movingLeadIdx = clampInt(g_movingLeadIdx, 0, 2);
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;
@@ -7459,6 +8581,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
     if (api->register_tick(ctx, [](void*, double dt) {
             drainPending();
             drainCars();
+            drainMoving();
             drainAircraft();
             drainTransports();
             if (g_warActive && g_live) tickWar(dt);
@@ -7470,7 +8593,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.6-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.7-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -7506,13 +8629,17 @@ void addonShutdown() {
         const int aircraft = cleanupAircraft(&airBlips);
         blips += airBlips;
         const int transportVeh = cleanupTransports();
+        // 0.5.7 moving war: tracked skirmish cars, unconverted crew and queued spawns.
+        const MovingCleanup movingCleanup = releaseMovingSkirmishes("addon shutdown");
         cleanupNow(doomed);
         logf(KEROSENE_LOG_INFO, "cleanup removed %d peds, %d cars, %d aircraft, %d blips, %d sides reset", peds,
-             cars, aircraft, blips, sides);
+             cars + movingCleanup.vehicles, aircraft, blips + movingCleanup.blips, sides);
         if (transportVeh > 0) logf(KEROSENE_LOG_INFO, "cleanup also removed %d transport vehicle(s)", transportVeh);
     }
     g_fighters.clear();
     g_warActive = false;
+    g_warMoving = false;
+    g_movingRolling = false;
     g_truceActive = false;
     g_truceTimer = 0.0;
     g_truceNoPoliceSec = 0.0;
@@ -7535,7 +8662,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.6-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.7-dev");
     return KEROSENE_OK;
 }
 
