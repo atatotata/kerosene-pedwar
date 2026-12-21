@@ -188,6 +188,42 @@ const char* const kPoliceFemaleModels[] = {"s_f_x_vb_policeambient_00", "s_f_x_k
                                            "s_f_x_lx_policeambient_00", "s_f_x_mc_policeambient_00",
                                            "s_f_x_pg_policeambient_00", "s_f_x_wb_policeambient_00"};
 constexpr int kPoliceFemaleCount = int(sizeof(kPoliceFemaleModels) / sizeof(kPoliceFemaleModels[0]));
+// 0.5.9: broader law recognition. Kerosene's ESP labels peds from four peds.txt categories "Police" ("Police &
+// Law", "SWAT & Tactical", "Military & Coast Guard", "Security & Guards"), but KeroPedInfoV1.category is
+// KEROSENE_CATEGORY_LAW only for "Police & Law" (the others are OTHER). The three remaining categories are
+// listed here by model name exactly as they appear in Kerosene's peds.txt (19 SWAT & Tactical, 16 Military &
+// Coast Guard, 29 Security & Guards = 64 names) and matched against info.model with modelKey(), the same way
+// the gang fallback table works. None of these names overlaps kGangSets/kLocalModels or another peds.txt
+// category, and "Police & Law" keeps being recognised through category LAW. isLawPed() (recruits block) is the
+// single predicate built on these tables.
+const char* const kLawSwatModels[] = {
+    "s_m_x_aa_armoredswat_00", "s_m_x_aa_lightarmoredswat_00", "s_m_x_bv_tacticallight_00",
+    "s_m_x_ca_tacticalheavy_00", "s_m_x_ca_tacticallight_00", "s_m_x_kc_tacticalheavy_00",
+    "s_m_x_kc_tacticallight_00", "s_m_x_lc_tacticalheavy_00", "s_m_x_lc_tacticallight_00",
+    "s_m_x_lx_policelighttactical_00", "s_m_x_lx_tacticalheavy_00", "s_m_x_mc_tacticalheavy_00",
+    "s_m_x_mc_tacticallight_00", "s_m_x_pg_tacticallight_00", "s_m_x_vb_tacticallight_00",
+    "s_m_x_vc_tacticallight_00", "s_m_x_vd_policeairporttacticallight_00", "s_m_x_vd_tacticalheavy_00",
+    "s_m_x_vd_tacticallight_00",
+};
+const char* const kLawMilitaryModels[] = {
+    "m_coa_helis_m_00", "m_coa_helis_m_01", "m_coa_raid_m_01", "m_rob_boat_m_02", "s_f_x_aa_coastguard_00",
+    "s_m_x_aa_coastguard_00", "s_m_x_aa_coastguardboat_00", "s_m_x_aa_coastguardtacticalheavy_00",
+    "s_m_x_aa_coastguardtacticallight_00", "s_m_x_aa_elitecoastguard_00", "s_m_x_aa_elitecoastguardheavy_00",
+    "s_m_x_aa_elitecoastguardlight_00", "s_m_x_aa_navycasual_00", "s_m_x_aa_navycombat_00",
+    "s_m_x_aa_navypilot_00", "s_m_x_kl_navydressuniform_00",
+};
+const char* const kLawSecurityModels[] = {
+    "g_m_m_penthouse_security_00", "g_m_m_penthouse_security_01", "m_clb_party_m_01", "s_f_m_prison_guard_00",
+    "s_f_x_aa_privatesecurityhighend_00", "s_f_x_aa_securityguard_00", "s_f_x_aa_securityguardbank_00",
+    "s_f_x_aa_securityguardprison_00", "s_f_x_aa_securityguardwarehouse_00", "s_f_x_di_privatesecurity_00",
+    "s_m_m_aa_bouncerhigh_00", "s_m_m_guard_prison_00", "s_m_x_aa_bouncerlow_00", "s_m_x_aa_lplsecurity_00",
+    "s_m_x_aa_privatesecurityhigh_00", "s_m_x_aa_privatesecurityhighend_00", "s_m_x_aa_securityguard_00",
+    "s_m_x_aa_securityguardbank_00", "s_m_x_aa_securityguardgolfmarshal_00", "s_m_x_aa_securityguardprison_00",
+    "s_m_x_aa_securityguardwarehouse_00", "s_m_x_aa_securityguardzoo_00", "s_m_x_aa_sprunksecurity_00",
+    "s_m_x_cellerica_security", "s_m_x_cellerica_security_01", "s_m_x_di_privatesecurity_00",
+    "s_m_x_privatesecuritybodyguard_00", "s_m_x_yh_yhotelstaffsecurityexterior_00",
+    "s_m_x_yh_yhotelstaffsecurityinterior_00",
+};
 const char* const kLocalModels[] = {"a_m_m_myways_00", "a_m_o_aa_genpopcuban_mixed_mixed_mid_00",
                                     "a_m_o_aa_genpopretireecasual_mixed_mixed_mid_00",
                                     "a_m_m_aa_touristhigh_mixed_mixed_high_00"};
@@ -406,7 +442,10 @@ double g_truceTimer = 0.0;           // 1 Hz truce pass timer
 double g_truceStartAt = 0.0;
 double g_truceCooldownUntil = 0.0;   // war time before which no new truce may start
 double g_truceNoPoliceSec = 0.0;     // continuous seconds with no living truce police and 0 ambient police
-int g_truceLastAmbient = 0;          // ambient law peds in the zone at the last scan
+int g_truceAmbient = 0;              // 0.5.9: unadopted ambient law peds in the zone at the last scan
+int g_truceAmbientFoot = 0;          // ... of those, on foot
+int g_truceAmbientInVeh = 0;         // ... of those, riding in a vehicle
+int g_truceAmbientPeak = 0;          // highest g_truceAmbient seen this war (war summary)
 int g_truceStarts = 0, g_trucePoliceKilled = 0, g_trucePoliceReleased = 0;
 double g_truceSeconds = 0.0;         // total active truce time this war
 bool g_truceRelFailLogged = false;   // non-OK side_relation result logged once per war
@@ -416,6 +455,7 @@ double g_truceReleaseWarnAt = -1e9;
 double g_truceAdoptWarnAt = -1e9;
 double g_truceCapWarnAt = -1e9;
 double g_truceStartWarnAt = -1e9;
+double g_truceScanWarnAt = -1e9;     // 0.5.9: 10 s rate limiter for the ambient-law scan diagnostic
 // 0.5.8 wanted backup + vehicle busters: snapshot (copied in startWar) and runtime state. Every API call
 // (wanted_get, peds_near, ped_adopt, ped_release, ped_fight) runs on the UI fiber in tickWar; only the buster
 // re-arm job runs on a worker (ped_give_weapon and ped_arm_set are worker-only there).
@@ -6255,13 +6295,17 @@ void startWar() {
     g_truceStartAt = 0.0;
     g_truceCooldownUntil = 0.0;
     g_truceNoPoliceSec = 0.0;
-    g_truceLastAmbient = 0;
+    g_truceAmbient = 0;
+    g_truceAmbientFoot = 0;
+    g_truceAmbientInVeh = 0;
+    g_truceAmbientPeak = 0;
     g_truceStarts = 0;
     g_trucePoliceKilled = 0;
     g_trucePoliceReleased = 0;
     g_truceSeconds = 0.0;
     g_truceRelFailLogged = false;
     g_truceReleaseWarnAt = g_truceAdoptWarnAt = g_truceCapWarnAt = g_truceStartWarnAt = -1e9;
+    g_truceScanWarnAt = -1e9;
     // 0.5.8 wanted backup: fresh runtime state per war; only the snapshot above feeds it.
     g_backupTimer = 0.0;
     g_backupWantedAt = -1e9;
@@ -6526,6 +6570,7 @@ void stopWar(const char* reason) {
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
     const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
     const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
+    const int truceAmbientPeak = g_truceAmbientPeak;  // 0.5.9: peak unadopted ambient law count this war
     const bool movingOn = g_warMoving;            // 0.5.7: per-war snapshot for the moving summary line
     const int movingSent = g_movingSent, movingConverted = g_movingConverted;
     const int movingCarsBefore = g_movingCarsGone;
@@ -6547,6 +6592,7 @@ void stopWar(const char* reason) {
     // 0.5.6 police truce: release adopted truce police (never despawned), drop holdout flags and put the normal
     // relation matrix back so the next war starts clean.
     stopTruce("war stopped");
+    g_truceAmbient = g_truceAmbientFoot = g_truceAmbientInVeh = 0;  // 0.5.9: no scan runs once the war stops
     releaseAllWantedCops("war stopped", false);  // 0.5.8: ped_release, entries kept despawned (cleanup skips them)
     // 0.5.3: snapshot the recruit counters after the release above, so recruits released because the war stopped
     // are counted in the summary (W4 said "released 0" while "recruit released (war stopped)" was logged).
@@ -6666,8 +6712,9 @@ void stopWar(const char* reason) {
     logf(KEROSENE_LOG_INFO, "recruits adopted %d, released %d, died %d", recruitsAdopted, recruitsReleased,
          recruitsDied);
     if (truceEligible)
-        logf(KEROSENE_LOG_INFO, "police truce: starts %d, active %.0f s, truce police killed %d, released %d",
-             truceStarts, truceSeconds, trucePoliceKilled, trucePoliceReleased);
+        logf(KEROSENE_LOG_INFO,
+             "police truce: starts %d, active %.0f s, truce police killed %d, released %d, ambient peak %d",
+             truceStarts, truceSeconds, trucePoliceKilled, trucePoliceReleased, truceAmbientPeak);
     if (backupOn)
         logf(KEROSENE_LOG_INFO,
              "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
@@ -7453,6 +7500,24 @@ bool isLawGroup(const KeroPedInfoV1& info) {
     return info.side == kCopGroup || info.home_side == kCopGroup;
 }
 
+// 0.5.9: model-key fallback for the three peds.txt categories Kerosene's ESP already labels "Police" but
+// ped_info.category reports as OTHER (SWAT & Tactical, Military & Coast Guard, Security & Guards).
+bool isLawModelKey(uint64_t model) {
+    for (const char* name : kLawSwatModels)
+        if (modelKey(name) == model) return true;
+    for (const char* name : kLawMilitaryModels)
+        if (modelKey(name) == model) return true;
+    for (const char* name : kLawSecurityModels)
+        if (modelKey(name) == model) return true;
+    return false;
+}
+
+// The single law predicate used by the Police Truce, Wanted backup and gang recruit classification: peds.txt
+// "Police & Law" (category LAW), the COP relationship group, or a model from the SWAT/Military/Security tables.
+bool isLawPed(const KeroPedInfoV1& info) {
+    return info.category == KEROSENE_CATEGORY_LAW || isLawGroup(info) || isLawModelKey(info.model);
+}
+
 // FT_LOCAL factions are gang sides too: "Use locals" converts every gang plan to FT_LOCAL, and the old
 // FT_GANG-only scan then had nowhere to put a recruited gang ped. Never branch to kPoliceFaction here.
 bool isGangFaction(int i) {
@@ -7706,7 +7771,7 @@ int adoptTrucePolice(const KeroHandle* ambient, int count) {
         info.size = sizeof info;
         if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
-        if (info.in_vehicle) continue;  // 0.5.6: law peds riding in a car are left alone; once on foot they are adopted
+        // 0.5.9: law peds riding in a vehicle are adopted too; ped_adopt may refuse (counted as failed below).
         const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
         if (rc == KEROSENE_LIMIT) {
             if (truceWarnDue(g_truceCapWarnAt)) {
@@ -7730,6 +7795,7 @@ int adoptTrucePolice(const KeroHandle* ambient, int count) {
         f.accuracy = randomAccuracy();
         f.hp = float(info.health);
         f.pos = info.pos;
+        f.inVehicle = info.in_vehicle != 0;  // 0.5.9: may be a cop still riding in a patrol car
         f.adopted = true;
         f.truceCop = true;
         f.recruit = false;
@@ -7845,8 +7911,11 @@ void stopTruce(const char* why) {
 //
 // Scan window: peds_near(zone, radius, near, kTruceScanCap) returns the nearest kTruceScanCap peds of ANY kind
 // (Kerosene does not clamp the cap; the game's own nearby-ped list is read once and the API keeps at most cap
-// entries sorted by distance to the player), so the law filter runs after that cut. Peds on foot only: a law ped
-// sitting in a vehicle is skipped and picked up once it is on foot.
+// entries sorted by distance to the player), so the law filter runs after that cut. 0.5.9: law peds on foot AND
+// riding in vehicles are counted and adopted (the law predicate is isLawPed: category LAW, COP group, or a
+// SWAT & Tactical / Military & Coast Guard / Security & Guards model). g_truceAmbient holds the unadopted
+// ambient law count of the last scan (war-owned/adopted peds are filtered out by isWarOwnedHandle), on top of
+// which the 10 s diagnostic below reports why a truce did or did not start.
 //
 // End rule: the truce ends after kTruceEndHysteresis seconds with no living truce police. Ambient peds are
 // adopted first in the same pass, so ambient police that can be adopted become live truce police and hold the
@@ -7859,7 +7928,7 @@ void trucePass(double sinceLast) {
     KeroHandle near[kTruceScanCap] = {};
     const int found = int(g_api->peds_near(g_api->context, g_zoneCentre, float(g_radius), near, kTruceScanCap));
     KeroHandle ambient[kTruceScanCap] = {};
-    int ambientCount = 0;
+    int ambientCount = 0, onFoot = 0, inVeh = 0;
     for (int i = 0; i < found && ambientCount < kTruceScanCap; ++i) {
         if (!handleValid(near[i]) || isWarOwnedHandle(near[i])) continue;
         KeroPedInfoV1 info{};
@@ -7867,11 +7936,23 @@ void trucePass(double sinceLast) {
         if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) continue;
         if (info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
-        if (info.in_vehicle) continue;  // a law ped riding in a vehicle: adopted on a later scan once on foot
-        if (info.category != KEROSENE_CATEGORY_LAW && !isLawGroup(info)) continue;
+        if (!isLawPed(info)) continue;
+        // 0.5.9: law peds riding in vehicles count and are adopted too (adoptTrucePolice handles refusal).
+        if (info.in_vehicle) ++inVeh;
+        else ++onFoot;
         ambient[ambientCount++] = near[i];
     }
-    g_truceLastAmbient = ambientCount;
+    g_truceAmbient = ambientCount;
+    g_truceAmbientFoot = onFoot;
+    g_truceAmbientInVeh = inVeh;
+    if (ambientCount > g_truceAmbientPeak) g_truceAmbientPeak = ambientCount;
+    // 0.5.9 diagnostics: at most one line per 10 s (1 Hz pass), in both states, so a log shows the unadopted
+    // ambient law peds in the zone against the live (adopted) truce police and the number needed to start.
+    if (truceWarnDue(g_truceScanWarnAt)) {
+        logf(KEROSENE_LOG_INFO,
+             "truce: ambient law %d (%d on foot, %d in vehicles) unadopted, %d truce police live, need %d, zone %.0f m",
+             ambientCount, onFoot, inVeh, trucePoliceAlive(), g_warTruceNeed, double(g_radius));
+    }
     if (!g_truceActive) {
         if (ambientCount >= g_warTruceNeed && g_elapsed >= g_truceCooldownUntil) startTruce(ambient, ambientCount);
         return;
@@ -8031,7 +8112,7 @@ int adoptWantedPolice(const KeroVec3& at, int want) {
         info.size = sizeof info;
         if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || info.alive != 1) continue;
         if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
-        if (info.category != KEROSENE_CATEGORY_LAW && !isLawGroup(info)) continue;
+        if (!isLawPed(info)) continue;  // 0.5.9: same broader law predicate as the Police Truce
         const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
         if (rc == KEROSENE_LIMIT) {
             if (truceWarnDue(g_backupCapWarnAt)) {
@@ -8314,7 +8395,8 @@ void recruitPass() {
         }
         // LAW wins over GANG: a law ped wearing a gang kit is still police. The group is read as well as the
         // model label, because Kerosene's category is derived from peds.txt and does not know REL_GANG*.
-        const bool law = info.category == KEROSENE_CATEGORY_LAW || isLawGroup(info);
+        // 0.5.9: isLawPed also accepts the SWAT / Military / Security model tables the ESP labels "Police".
+        const bool law = isLawPed(info);
         const int flavour = law ? kGangGroupUnknown : gangFlavourOf(info);
         const bool byGroup = flavour != kGangGroupUnknown;
         const bool byModel = !law && !byGroup && info.category != KEROSENE_CATEGORY_GANG && isGangModel(info.model);
@@ -8562,19 +8644,19 @@ void tickWar(double dt) {
         if (g_warEscalation)
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d, "
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d ambient %d, "
                  "backup %d wanted %d cops %d busters %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
-                 truceHold, backupTelOn, wanted, backupTelCops, backupTelBusters);
+                 truceHold, g_truceAmbient, backupTelOn, wanted, backupTelCops, backupTelBusters);
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d, "
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d ambient %d, "
                  "backup %d wanted %d cops %d busters %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold,
-                 backupTelOn, wanted, backupTelCops, backupTelBusters);
+                 g_truceAmbient, backupTelOn, wanted, backupTelCops, backupTelBusters);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
@@ -9183,11 +9265,15 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_truceStartAt = 0.0;
     g_truceCooldownUntil = 0.0;
     g_truceNoPoliceSec = 0.0;
-    g_truceLastAmbient = 0;
+    g_truceAmbient = 0;
+    g_truceAmbientFoot = 0;
+    g_truceAmbientInVeh = 0;
+    g_truceAmbientPeak = 0;
     g_truceStarts = g_trucePoliceKilled = g_trucePoliceReleased = 0;
     g_truceSeconds = 0.0;
     g_truceRelFailLogged = false;
     g_truceReleaseWarnAt = g_truceAdoptWarnAt = g_truceCapWarnAt = g_truceStartWarnAt = -1e9;
+    g_truceScanWarnAt = -1e9;
     g_warPoliceTruce = false;
     g_warTruceNeed = 4;
     g_warTruceHoldoutPct = 25;
@@ -9333,7 +9419,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.8-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.9-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -9389,6 +9475,10 @@ void addonShutdown() {
     g_truceActive = false;
     g_truceTimer = 0.0;
     g_truceNoPoliceSec = 0.0;
+    g_truceAmbient = 0;
+    g_truceAmbientFoot = 0;
+    g_truceAmbientInVeh = 0;
+    g_truceAmbientPeak = 0;
     g_world = false;
     g_api = nullptr;
 }
@@ -9408,7 +9498,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.8-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.9-dev");
     return KEROSENE_OK;
 }
 

@@ -7,6 +7,30 @@ the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
+## [Unreleased] - 0.5.9-dev
+
+### Added
+
+- Broader police recognition: a single `isLawPed` predicate (`KEROSENE_CATEGORY_LAW`, COP side or home group, or a
+  model in the new `kLawSwatModels` / `kLawMilitaryModels` / `kLawSecurityModels` tables) is now the law test for
+  the Police truce scan and adoption, Wanted backup adoption and the gang recruit classification. The tables are
+  copied from Kerosene's `peds.txt` categories SWAT & Tactical (19 models), Military & Coast Guard (16) and
+  Security & Guards (29) - the three categories the Kerosene ESP already labels "Police" next to "Police & Law",
+  while `ped_info().category` reports them as `OTHER`. Matching uses the existing `modelKey` hash of the model
+  name (same mechanism as the gang fallback table); `peds.txt` is not read at runtime, no new native is used, and
+  none of the 64 names overlaps the gang or local model pools. Law still wins over gang classification, and law
+  recruits still need a real law faction in the war.
+- Truce scan diagnostics: the 1 Hz truce scan now keeps the unadopted ambient law count of the zone (`g_truceAmbient`,
+  with on-foot and in-vehicle tallies) whether or not a truce is active, and logs at most once per 10 s
+  `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K, zone R m`. The 5 s
+  telemetry truce fields add `ambient N` and the war-end truce summary adds `ambient peak M` (the war's highest
+  unadopted ambient count).
+- In-vehicle law peds count for the Police truce: the `in_vehicle` skip is removed from the truce scan, so law peds
+  riding in vehicles (e.g. patrol cars) count toward the ambient total and can be adopted as truce police; adopted
+  fighters record their `inVehicle` state at adoption and `pollFighters` keeps it fresh, and a `ped_adopt` refusal
+  on an in-vehicle ped is handled like any other refusal. Existing targeting already accepts in-vehicle targets.
+  Existing World API only; header and VENDORED unchanged; static validation only (not verified in-game).
+
 ## [Unreleased] - 0.5.8-dev
 
 ### Added

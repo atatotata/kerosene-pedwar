@@ -1,4 +1,4 @@
-PED WAR 0.5.8-dev  -  install guide
+PED WAR 0.5.9-dev  -  install guide
 ===================================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
@@ -6,7 +6,8 @@ player: small gangs (or gangs vs police), vehicle, boat, parachute and plane
 reinforcements, escalation, pursuit and cover spawning, an optional police truce
 for gang-vs-gang wars, rolling moving-war skirmishes in Follow mode, an optional
 wanted backup that turns partner gangs (and vehicle busters) on the police that
-come for you while wanted, all under
+come for you while wanted (0.5.9-dev: SWAT, military and security models count as
+police too, and in-vehicle law peds count for the truce), all under
 Addons > Ped War in the Kerosene menu. Trains are disabled (since 0.5.4): the game
 build faults on the train native, so the saved toggle is ignored.
 
@@ -36,7 +37,7 @@ the World API requirement stub row and the addon stays inert.
 WHICH ZIP
 ---------
 
-The zip names below are from the last release (0.5.5). The 0.5.8-dev version this
+The zip names below are from the last release (0.5.5). The 0.5.9-dev version this
 guide is shipped with is a development build, not a release, and has no zip names
 of its own yet.
 

@@ -34,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.8-dev** (a development build; tagged releases are on the
+Current version: **0.5.9-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -75,6 +75,10 @@ and safety caps are all menu settings and are saved between sessions.
 - **Wanted backup and vehicle busters (0.5.8-dev, off by default)** - in a gang-vs-gang war, police that come for
   you while wanted are adopted as backup targets; your partner gangs turn launchers on their cars. See
   [Wanted backup](#wanted-backup).
+- **Broader police recognition and truce scan diagnostics (0.5.9-dev)** - SWAT & Tactical, Military & Coast Guard
+  and Security & Guards peds count as police (the same four categories Kerosene's ESP labels "Police"), law peds
+  riding in vehicles count for the Police truce, and a rate-limited scan line reports the unadopted ambient law
+  around the zone. See [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -607,14 +611,22 @@ not qualify).
 
 - **Area and detection**: once a second a scan calls `peds_near` on the war zone circle (zone centre, zone radius)
   for the nearest **128 peds of any kind** (Kerosene does not clamp the cap; the list comes from the game's
-  nearby-ped list around the player, sorted by distance to the player), then filters for living ambient law peds
-  (category LAW or a ped whose side or home group is the COP police group). War-owned peds are skipped after that
+  nearby-ped list around the player, sorted by distance to the player), then filters for living ambient law peds.
+  **Law** (0.5.9-dev) means peds.txt category "Police & Law" (`KEROSENE_CATEGORY_LAW`), a ped whose side or home
+  group is the COP police group, or a model from the SWAT & Tactical (19), Military & Coast Guard (16) or
+  Security & Guards (29) lists of Kerosene's `peds.txt` - the same four categories the Kerosene ESP labels
+  "Police" (Kerosene's `ped_info().category` only reports `LAW` for "Police & Law"; the other three come back as
+  `OTHER`). The model names live in Ped War's own tables (`kLawSwatModels`, `kLawMilitaryModels`,
+  `kLawSecurityModels`, matched with the same model-key hash used for gangs); `peds.txt` is not read at runtime
+  and no new native call is used. War-owned peds are skipped after that
   cut: living fighters, queued spawns, car, air and transport crews, the player, bodyguards, and truce police
   already adopted. Own police-car crews and already adopted truce police therefore never count as "ambient", and
-  in a very dense scene peds beyond the 128th nearest are not seen that second. Law peds sitting in a vehicle are
-  skipped; they are picked up on a later scan once they are on foot.
+  in a very dense scene peds beyond the 128th nearest are not seen that second. Law peds sitting in a vehicle now
+  count (on foot and in vehicles are tallied separately) and can be adopted too; `ped_adopt` may refuse an
+  in-vehicle ped, in which case it is skipped like any other refusal on a later scan.
 - **Truce start**: when at least **Police needed** ambient police are in the area and the 20 s cooldown after a
-  previous truce has elapsed, they are adopted with `ped_adopt` (up to the 48-ped world cap; a `KEROSENE_LIMIT`
+  previous truce has elapsed, they are adopted with `ped_adopt` (including law peds in vehicles, up to the 48-ped
+  world cap; a `KEROSENE_LIMIT`
   stops the adoption for that pass and is logged, rate-limited). The truce starts only when at least **Police
   needed** of them were actually adopted; a short attempt hands back whatever was adopted and logs (rate-limited)
   that not enough could be adopted. Adopted peds become `Fighter` entries on the police side (`kPoliceFaction`,
@@ -653,12 +665,20 @@ not qualify).
   holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
   police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
   cooldown starts. Stopping the war releases truce police and reverts relations too; the next war starts clean.
+- **Scan diagnostics (0.5.9-dev)**: while a truce-armed war is running, the 1 Hz scan keeps the count of
+  unadopted ambient law peds in the zone (on foot + in vehicles, whether or not a truce is active) and logs at
+  most once per 10 s `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K,
+  zone R m`, so a log shows whether the truce is waiting for law peds or for adoptable ones. The same unadopted
+  count is the `ambient` field of the 5 s telemetry line and its war-long maximum is the `ambient peak` field of
+  the war-end truce summary.
 - **Limitations**: ambient law peds adopted by another addon or in the player's group cannot be adopted and are
-  skipped; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a
-  very dense crowd some police can be beyond the cut for a pass; law peds riding in vehicles are ignored until
-  they are on foot; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap leaves no
-  room for truce police (the truce then ends); the truce does not stop the game's wanted system or scripted
-  police, only the war's own factions. Not verified in-game yet.
+  skipped; `ped_adopt` may refuse a law ped still sitting in a vehicle, and such a ped is simply retried on later
+  scans; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a
+  very dense crowd some police can be beyond the cut for a pass; the law model tables are static copies of
+  Kerosene's `peds.txt` categories, so a model added there later is only recognised if its `ped_info().category`
+  is `LAW` or its group is COP; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap
+  leaves no room for truce police (the truce then ends); the truce does not stop the game's wanted system or
+  scripted police, only the war's own factions. Not verified in-game yet - 0.5.9-dev is build-validated only.
 
 ## Moving war
 
@@ -750,6 +770,8 @@ setting itself is untouched and applies again next war.
 **How it works.** Once per second the mod reads `wanted_get()`. As soon as you are wanted, ambient police inside
 the backup radius are adopted with `ped_adopt` (never despawned) as tracked "wanted cops" alongside the war's own
 fighters, up to 6 alive at once and only while the ped budget has room; police already in pursuer cars are included.
+Since 0.5.9-dev "police" uses the same broader law test as the Police truce: peds.txt "Police & Law", COP group,
+or a SWAT & Tactical / Military & Coast Guard / Security & Guards model.
 The backup stays active while you are wanted and for 5 s after wanted drops to 0 (the end delay), then the wanted
 cops are handed back with `ped_release`. Dying or vanishing wanted cops go through the same release path, and the
 Clean up now / Stop war / shutdown paths release all of them before the normal cleanup.
@@ -850,9 +872,12 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   `police truce off` (and `police truce: skipped this war (...)` when the toggle was on but the war did not
   qualify); `pedwar: truce: N ambient police in the area (need K): F gangs pause, H holdouts keep fighting` on
   truce start; `pedwar: truce over after T s: ...` on truce end; `truce police: died|released (reason)` per truce
-  police ped; relation failures log once per war. The 5 s telemetry line adds `truce A police P holdouts H` and
-  the war-end summary adds `police truce: starts S, active T s, truce police killed K, released R` when the war
-  started with the truce enabled.
+  police ped; relation failures log once per war. Since 0.5.9-dev the 1 Hz scan also logs, at most once per 10 s
+  while a truce-armed war runs, `pedwar: truce: ambient law N (F on foot, V in vehicles) unadopted, P truce
+  police live, need K, zone R m` (the unadopted ambient law count against the live adopted truce police). The 5 s
+  telemetry line adds `truce A police P holdouts H ambient N` (N = the unadopted ambient law peds of the last
+  scan) and the war-end summary adds `police truce: starts S, active T s, truce police killed K, released R,
+  ambient peak M` (M = the highest N seen during the war) when the war started with the truce enabled.
 - Moving war (0.5.7-dev): the war-start settings line adds `moving war on (follow mode only, spacing S s or D m,
   lead L m)` or `moving war off`; `pedwar: moving war: rolling at X m/s` when a rolling stretch starts and
   `pedwar: moving war off (reason)` when it ends (slow, player left the vehicle, fixed zone mode, teleport, ...);
