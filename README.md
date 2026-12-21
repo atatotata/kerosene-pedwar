@@ -78,7 +78,7 @@ and safety caps are all menu settings and are saved between sessions.
 - **Broader police recognition and truce scan diagnostics (0.5.9-dev)** - SWAT & Tactical, Military & Coast Guard
   and Security & Guards peds count as police (the same four categories Kerosene's ESP labels "Police"), law peds
   riding in vehicles count for the Police truce, and a rate-limited scan line reports the unadopted ambient law
-  around the zone. See [Police truce](#police-truce).
+  around the zone; truce police that leave the zone are released after 3 scans. See [Police truce](#police-truce).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -612,12 +612,16 @@ not qualify).
 - **Area and detection**: once a second a scan calls `peds_near` on the war zone circle (zone centre, zone radius)
   for the nearest **128 peds of any kind** (Kerosene does not clamp the cap; the list comes from the game's
   nearby-ped list around the player, sorted by distance to the player), then filters for living ambient law peds.
-  **Law** (0.5.9-dev) means peds.txt category "Police & Law" (`KEROSENE_CATEGORY_LAW`), a ped whose side or home
-  group is the COP police group, or a model from the SWAT & Tactical (19), Military & Coast Guard (16) or
-  Security & Guards (29) lists of Kerosene's `peds.txt` - the same four categories the Kerosene ESP labels
-  "Police" (Kerosene's `ped_info().category` only reports `LAW` for "Police & Law"; the other three come back as
-  `OTHER`). The model names live in Ped War's own tables (`kLawSwatModels`, `kLawMilitaryModels`,
-  `kLawSecurityModels`, matched with the same model-key hash used for gangs); `peds.txt` is not read at runtime
+  **Law** (0.5.9-dev) means the same four `peds.txt` categories the Kerosene ESP labels "Police": "Police & Law"
+  (`KEROSENE_CATEGORY_LAW`), "SWAT & Tactical", "Military & Coast Guard" and "Security & Guards", plus a ped
+  whose side or home group is the COP police group. Concretely: peds.txt category "Police & Law", or a model
+  from the SWAT & Tactical (19), Military & Coast Guard (16) or Security & Guards (29) lists of Kerosene's
+  `peds.txt` (Kerosene's `ped_info().category` only reports `LAW` for "Police & Law"; the other three come back
+  as `OTHER`). Note that the Security & Guards list includes static venue staff and guards, private security and
+  bouncers (e.g. penthouse security, club bouncers, hotel and venue security), so the truce and Wanted backup can
+  count those too when they are the nearest peds around the zone. The model names live in Ped War's own tables
+  (`kLawSwatModels`, `kLawMilitaryModels`, `kLawSecurityModels`, hashed once into a 64-key cache and matched with
+  the same model-key hash used for gangs); `peds.txt` is not read at runtime
   and no new native call is used. War-owned peds are skipped after that
   cut: living fighters, queued spawns, car, air and transport crews, the player, bodyguards, and truce police
   already adopted. Own police-car crews and already adopted truce police therefore never count as "ambient", and
@@ -665,6 +669,11 @@ not qualify).
   holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
   police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
   cooldown starts. Stopping the war releases truce police and reverts relations too; the next war starts clean.
+  **Truce police that leave the zone** (for example a cop adopted out of a patrol car that drives away) are
+  released when the 1 Hz zone scan does not find them among the peds near the zone centre for 3 consecutive
+  passes (`ped_release`, blip removed, logged as `truce police: released (left the area)`, never despawned); if
+  that leaves no living truce police, the normal 3 s hysteresis ends the truce. The check uses the scan's handle
+  list only, with no extra per-ped calls, and does not touch wanted cops.
 - **Scan diagnostics (0.5.9-dev)**: while a truce-armed war is running, the 1 Hz scan keeps the count of
   unadopted ambient law peds in the zone (on foot + in vehicles, whether or not a truce is active) and logs at
   most once per 10 s `truce: ambient law N (F on foot, V in vehicles) unadopted, P truce police live, need K,
@@ -676,7 +685,8 @@ not qualify).
   scans; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a
   very dense crowd some police can be beyond the cut for a pass; the law model tables are static copies of
   Kerosene's `peds.txt` categories, so a model added there later is only recognised if its `ped_info().category`
-  is `LAW` or its group is COP; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap
+  is `LAW` or its group is COP; a truce cop inside the zone but beyond the 128th nearest ped of the scan for 3
+  passes in a row would be released as having left the area; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap
   leaves no room for truce police (the truce then ends); the truce does not stop the game's wanted system or
   scripted police, only the war's own factions. Not verified in-game yet - 0.5.9-dev is build-validated only.
 

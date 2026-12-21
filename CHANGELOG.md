@@ -29,6 +29,15 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
   riding in vehicles (e.g. patrol cars) count toward the ambient total and can be adopted as truce police; adopted
   fighters record their `inVehicle` state at adoption and `pollFighters` keeps it fresh, and a `ped_adopt` refusal
   on an in-vehicle ped is handled like any other refusal. Existing targeting already accepts in-vehicle targets.
+  The law is explicitly the same four `peds.txt` categories Kerosene's ESP labels "Police" (Police & Law, SWAT &
+  Tactical, Military & Coast Guard, Security & Guards); the Security table includes static venue staff, private
+  security and bouncers, so the truce and Wanted backup can count them.
+- Truce cops that leave the zone: the 1 Hz truce scan now also checks the handle list it already fetched against
+  every living truce cop (`Fighter::zoneMiss`, no extra per-ped calls). A cop not found in the zone scan for 3
+  consecutive passes (for example one adopted out of a patrol car that drove away, or one that wandered off) is
+  released with `ped_release` ("left the area", never despawned); if that empties the truce police the normal 3 s
+  hysteresis ends the truce. Wanted cops are untouched, and the 64 law model keys are hashed once on first use
+  instead of on every check.
   Existing World API only; header and VENDORED unchanged; static validation only (not verified in-game).
 
 ## [Unreleased] - 0.5.8-dev

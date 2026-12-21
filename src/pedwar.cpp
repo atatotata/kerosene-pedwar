@@ -318,6 +318,7 @@ struct Fighter {
     // 0.5.6 police truce: truceCop = adopted ambient law ped policing a truce (never despawned); holdout = gang
     // fighter on its faction's holdout side while the truce runs.
     bool truceCop = false;
+    int zoneMiss = 0;         // 0.5.9 M1: consecutive 1 Hz zone scans that did not find this truce cop
     bool holdout = false;
     // 0.5.8 wanted backup: wantedCop = adopted ambient law ped that came for the wanted player (never despawned);
     // buster = this gang fighter was rolled as a vehicle buster (anti-vehicle launcher), busterArmed = queued.
@@ -7503,12 +7504,24 @@ bool isLawGroup(const KeroPedInfoV1& info) {
 // 0.5.9: model-key fallback for the three peds.txt categories Kerosene's ESP already labels "Police" but
 // ped_info.category reports as OTHER (SWAT & Tactical, Military & Coast Guard, Security & Guards).
 bool isLawModelKey(uint64_t model) {
-    for (const char* name : kLawSwatModels)
-        if (modelKey(name) == model) return true;
-    for (const char* name : kLawMilitaryModels)
-        if (modelKey(name) == model) return true;
-    for (const char* name : kLawSecurityModels)
-        if (modelKey(name) == model) return true;
+    // 0.5.9 review L1: the 64 model keys are hashed once on first use instead of on every check (modelKey is a
+    // plain name hash; this runs on the UI fiber only, and the static initialisation is thread-safe anyway).
+    static_assert(sizeof(kLawSwatModels) / sizeof(kLawSwatModels[0]) +
+                          sizeof(kLawMilitaryModels) / sizeof(kLawMilitaryModels[0]) +
+                          sizeof(kLawSecurityModels) / sizeof(kLawSecurityModels[0]) ==
+                      64,
+                  "law model tables changed size; update the key cache");
+    static uint64_t keys[64] = {};
+    static bool ready = false;
+    if (!ready) {
+        int n = 0;
+        for (const char* name : kLawSwatModels) keys[n++] = modelKey(name);
+        for (const char* name : kLawMilitaryModels) keys[n++] = modelKey(name);
+        for (const char* name : kLawSecurityModels) keys[n++] = modelKey(name);
+        ready = true;
+    }
+    for (int i = 0; i < 64; ++i)
+        if (keys[i] == model) return true;
     return false;
 }
 
@@ -7946,12 +7959,35 @@ void trucePass(double sinceLast) {
     g_truceAmbientFoot = onFoot;
     g_truceAmbientInVeh = inVeh;
     if (ambientCount > g_truceAmbientPeak) g_truceAmbientPeak = ambientCount;
+    // 0.5.9 M1: a truce cop that leaves the zone (e.g. a law ped adopted out of a car that drives away) would keep
+    // trucePoliceAlive() > 0, hold the 3 s end rule and a 48-ped slot, and keep drawing gang fighters after it.
+    // The zone scan already returns the nearest kTruceScanCap peds around the zone centre inside g_radius, so a
+    // living truce cop inside the zone is in `near`. No extra ped_info call: match handles against `near` and
+    // release (ped_release, never despawn, blip removed, "left the area") after kTruceZoneMisses consecutive
+    // passes without finding the cop there. Releasing only sets flags on the entry (no erase), so the loop over
+    // g_fighters stays valid, and wanted cops (truceCop == false) are untouched.
+    constexpr int kTruceZoneMisses = 3;
+    for (Fighter& f : g_fighters) {
+        if (!f.truceCop || f.despawned || !f.alive) continue;
+        bool inZone = false;
+        for (int i = 0; i < found; ++i)
+            if (sameHandle(near[i], f.h)) {
+                inZone = true;
+                break;
+            }
+        if (inZone) {
+            f.zoneMiss = 0;
+            continue;
+        }
+        if (++f.zoneMiss >= kTruceZoneMisses) releaseTruceCop(f, "left the area", false);
+    }
     // 0.5.9 diagnostics: at most one line per 10 s (1 Hz pass), in both states, so a log shows the unadopted
     // ambient law peds in the zone against the live (adopted) truce police and the number needed to start.
     if (truceWarnDue(g_truceScanWarnAt)) {
         logf(KEROSENE_LOG_INFO,
              "truce: ambient law %d (%d on foot, %d in vehicles) unadopted, %d truce police live, need %d, zone %.0f m",
-             ambientCount, onFoot, inVeh, trucePoliceAlive(), g_warTruceNeed, double(g_radius));
+             g_truceAmbient, g_truceAmbientFoot, g_truceAmbientInVeh, trucePoliceAlive(), g_warTruceNeed,
+             double(g_radius));
     }
     if (!g_truceActive) {
         if (ambientCount >= g_warTruceNeed && g_elapsed >= g_truceCooldownUntil) startTruce(ambient, ambientCount);
