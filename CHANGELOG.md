@@ -14,18 +14,25 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
 - Moving war (**Factions > Moving war**, off by default; **Skirmish spacing** 15/20/30 s, default 20 s;
   **Skirmish lead** 140/180/220 m, default 180 m; saved with `item_set_saved` and snapshotted at war start, so
   changes take effect next war). In Follow-player wars, driving a live vehicle at **12 m/s for 2.5 s** starts
-  rolling (a worker land probe first requires a road node 20-80 m ahead at road level, so boats far from shore and
-  aircraft normally fail it). Rolling stops below **4 m/s for 3 s**, when the player leaves the vehicle or it is
-  gone/destroyed, when the mode is no longer Follow, or on a > 200 m position-sample jump (teleport, which also
-  releases the skirmishes). While rolling, at most 2 skirmishes are active; each spawns two rival cars (one per
-  faction, 3 crew each) on road nodes **lead** +/- 40 m ahead, chosen by a worker job that spends at most one road
+  rolling (a worker land probe first requires a road node 20-80 m ahead at road level ahead of the travel
+  direction, so boats far from shore and aircraft normally fail it). Rolling stops below **4 m/s for 3 s**, when
+  the player leaves the vehicle or it is gone/destroyed, when the mode is no longer Follow, when a **Police truce**
+  starts (`moving war off (police truce)`; rolling can restart after the truce, and in-flight spawn results that
+  arrive during it are cancelled, despawned and their node reservations released), or on a > 200 m
+  position-sample jump (teleport, which also releases the skirmishes). While rolling, at most 2 skirmishes are
+  active (2 skirmish slots, including converted prop-only cars until despawned); each spawns two rival cars (one
+  per faction, 3 crew each) on road nodes up to **lead** ± 50 m ahead (query range lead ± 40 m), chosen by a
+  worker job that spends at most one road
   query per tick (shared budget), validates the node is genuinely ahead (`dot >= 0.3 x distance`, road level,
-  rejecting the nearest-node fallback behind), places the rival 8-20 m away, reserves both nodes with the existing
-  8 m rule and uses the car-wave model tables. Rival pairs are the two factions with the fewest alive, rotated and
+  rejecting the nearest-node fallback behind), places the rival 8-20 m away, reserves both nodes under the same
+  8 m rule but in a separate moving list (checked against car-wave reservations, released on job failure,
+  cancellation/dropped results, car despawn and every release without touching car-wave reservations) and uses
+  the car-wave model tables. Rival pairs are the two factions with the fewest alive, rotated and
   never the previous pair when another rival pair exists. Crew get side, combat style, accuracy and the car-crew
   loadout like car waves; after 1.4 s both cars `vehicle_unload(veh, 0)` and 2 s later living crew become normal
   `Fighter`s (same conversion as car crews, no holdout side). The cars stay tracked as props and are despawned
-  (blip removed) when > 190 m from the player, destroyed (`exists == 0` / health <= 0) or the skirmish is older
+  (blip removed) when more than **190 m behind** the player along the travel direction (or > 400 m away in any
+  direction), destroyed (`exists == 0` / health <= 0) or the skirmish is older
   than 25 s with the player > 120 m away. Foot, car and transport waves pause while rolling (aircraft keep their
   own timer); existing fighters keep fighting and `relocatePass` handles stragglers. Moving crew are reserved and
   counted as pending in every ped-room calculation (foot/car/air waves, relocate, slot usage) and moving cars count

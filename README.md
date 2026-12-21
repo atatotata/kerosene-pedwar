@@ -669,14 +669,21 @@ How it works:
   driving near a road can still pass - the land check is a heuristic). Rolling stops when the speed stays below
   **4 m/s for 3 s**, when the player leaves the vehicle or it is gone/destroyed, when the zone mode is no longer
   Follow, or when a 0.25 s position sample jumps more than **200 m** (teleport; that also releases the skirmishes).
+  An active **Police truce** also ends rolling at once (`moving war off (police truce)`), no new roll (or spawn)
+  starts during the truce, and an in-flight spawn result arriving during it is cancelled and despawned; once the
+  truce is over the speed hold starts again from zero and rolling can resume.
   The log says `moving war: rolling at X m/s` on start and `moving war off (reason)` on stop.
-- **Spawning**: at most **2** skirmishes at once; each is two cars (one per faction) with **3 crew** each. Two
+- **Spawning**: at most **2** skirmishes at once (2 skirmish slots, which stay occupied by converted prop-only cars
+  until those are despawned); each is two cars (one per faction) with **3 crew** each. Two
   rival factions with plans are picked (fewest alive first, rotated on ties, the previous pair avoided when another
   rival pair exists, so four factions alternate pairs). A worker job spends at most one road query per tick
-  (shared budget with car waves): `road_node_toward` finds the first node **lead** +/- 40 m ahead, validated to be
+  (shared budget with car waves): `road_node_toward` finds the first node **lead** ± 50 m ahead (query range
+  lead ± 40 m, accepted up to lead ± 50 m), validated to be
   genuinely ahead (`dot(node - vehicle, travel direction) >= 0.3 x distance`, road level within 10 m) so the
   nearest-node fallback behind the vehicle is rejected, then a second node 8-20 m away takes the rival car. Nodes
-  are reserved with the existing 8 m car-node rule; the car models come from the same tier tables as car waves.
+  are reserved with the same 8 m rule as car waves (against both lists) but tracked in a separate moving list, so
+  they are released when a job fails or is cancelled, when its result is dropped, when that car despawns and on
+  every release (a car wave's own reservation is never touched); the car models come from the same tier tables as car waves.
   No valid node ahead is logged rate-limited as `moving: no road node ahead`.
 - **Crew and cars**: on the UI fiber each car gets `vehicle_prepare`, every crew member gets the faction side,
   combat style, accuracy and the car-crew loadout (same as car waves) and a faction-colour vehicle blip while
@@ -684,7 +691,8 @@ How it works:
   become normal `Fighter`s exactly like car crews (dead or missing crew are despawned, fighters get the faction
   side, combat style, accuracy and loadout, finite-ammo flag if that war has it). The cars stay as empty props
   tracked by the moving war: a car is despawned with `despawn` (and its blip removed) once it is more than **190 m**
-  from the player, or it is destroyed (`exists == 0` or health <= 0), or the skirmish is older than **25 s** with
+  behind the player along the travel direction (or more than **400 m** away in any direction as a safety cap), or
+  it is destroyed (`exists == 0` or health <= 0), or the skirmish is older than **25 s** with
   the player more than **120 m** away. Converted crew are ordinary fighters from then on: pursuit, stalemate
   pushes, relocate and cleanup treat them like any other fighter.
 - **While rolling**: foot waves, car waves and transport waves (boats, paradrops, plane landings) pause; aircraft
@@ -699,8 +707,9 @@ How it works:
   cleaned up with the other fighters. Accounting balances: unconverted crew sit in the moving-crew pending count,
   converted crew in `g_fighters`, never both.
 
-Limitations: skirmishes are skipped while the **Police truce** is active (no spawns during the truce; the roll
-continues); the skirmish cars are props after the crews unload and do not chase or fire; crews do not fight from
+Limitations: an active **Police truce** ends rolling at once and skirmishes are skipped for the rest of the truce
+(in-flight spawns are cancelled; rolling can start again after the truce, after 2.5 s at 12 m/s and a fresh land
+check); the skirmish cars are props after the crews unload and do not chase or fire; crews do not fight from
 the cars; the landing direction comes from position deltas (a heading fallback assumes the header's degrees and
 is only used before the first usable delta); the land check and the road queries are heuristics, so a road next to
 water or a bridge can still let a boat or a plane through; **not verified in-game yet** - 0.5.7-dev is
