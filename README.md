@@ -1,3 +1,5 @@
+> **Moved:** development continues in the consolidated monorepo [atatotata/kerosene-addons](https://github.com/atatotata/kerosene-addons) under `addons/pedwar/`. This repository is archived; it is kept so existing releases and links keep working.
+
 # Ped War — GTA VI NPC faction war addon for Kerosene (LarpCity / LCP)
 
 [![CI](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml)
