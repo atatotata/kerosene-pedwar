@@ -118,6 +118,15 @@ int g_movingLeadIdx = 1;      // 0..2 -> 140, 180, 220 m
 const int kMovingSpacingChoices[3] = {15, 20, 30};
 const int kMovingLeadChoices[3] = {140, 180, 220};
 
+// Wanted backup + vehicle busters (0.5.8, off by default): in a gang-vs-gang war, police that come for the player
+// while wanted are adopted as backup targets and partner gangs (and their busters) turn on them. Snapshotted at
+// startWar, so changes take effect next war.
+int g_wantedBackup = 0;      // off/on
+int g_backupRadiusIdx = 1;   // 0..2 -> 150, 200, 250 m
+int g_bustersIdx = 1;        // 0..2 -> 0, 25, 50 % of partner gang fighters are vehicle busters
+const int kBackupRadiusChoices[3] = {150, 200, 250};
+const int kBusterChoices[3] = {0, 25, 50};
+
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
 int g_trBoatWaves = 0;
@@ -274,6 +283,11 @@ struct Fighter {
     // fighter on its faction's holdout side while the truce runs.
     bool truceCop = false;
     bool holdout = false;
+    // 0.5.8 wanted backup: wantedCop = adopted ambient law ped that came for the wanted player (never despawned);
+    // buster = this gang fighter was rolled as a vehicle buster (anti-vehicle launcher), busterArmed = queued.
+    bool wantedCop = false;
+    bool buster = false;
+    bool busterArmed = false;
     // 0.5.5 finite ammo: finite = ped_ammo_set FINITE was applied; emptyAction=-1 not empty yet, else 0/1/2.
     bool ammoFinite = false;
     int ammoEmptyAction = -1;
@@ -304,6 +318,15 @@ bool isGangFaction(int i);  // defined with the recruit classifier; used by the 
 void releaseTruceCop(Fighter& f, const char* why, bool died);
 int releaseAllTrucePolice(const char* why, bool erase = true);
 void stopTruce(const char* why);
+// 0.5.8 wanted backup + vehicle busters (defined with the wanted-backup block, after the police truce).
+void releaseWantedCop(Fighter& f, const char* why, bool died);
+int releaseAllWantedCops(const char* why, bool erase = true);
+bool wantedAssistFaction(int faction);
+bool backupAssistActive();
+KeroHandle chooseWantedCopTarget(const Fighter& f);
+bool rollingBusterFor(int faction);
+void wantedPass(double sinceLast);
+void backupOrderPass();
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
 // Peds handed to an async cleanup job still hold their world-ped slot until that job despawns them, so budget them.
@@ -393,6 +416,46 @@ double g_truceReleaseWarnAt = -1e9;
 double g_truceAdoptWarnAt = -1e9;
 double g_truceCapWarnAt = -1e9;
 double g_truceStartWarnAt = -1e9;
+// 0.5.8 wanted backup + vehicle busters: snapshot (copied in startWar) and runtime state. Every API call
+// (wanted_get, peds_near, ped_adopt, ped_release, ped_fight) runs on the UI fiber in tickWar; only the buster
+// re-arm job runs on a worker (ped_give_weapon and ped_arm_set are worker-only there).
+constexpr double kBackupEndDelay = 5.0;       // seconds wanted must stay 0 before the backup ends
+constexpr int kBackupMaxCops = 6;             // most live wanted cops at once (ped-cap room permitting)
+constexpr int kBackupScanCap = 128;           // peds_near cap for the law scan around the player
+constexpr double kBackupOrderInterval = 2.0;  // seconds between partner order passes
+constexpr int kBackupOrderBudget = 14;        // most ped_fight orders per order pass
+constexpr int kBusterFragAmmo = 4;
+constexpr int kBusterBatch = 8;               // busters per worker arm job
+constexpr uint32_t kBusterLauncherHash = 0x1FEF3CBDu;  // Hauners H-AT (also in Kerosene's Heavy set)
+constexpr uint32_t kBusterFragHash = 0xC24E18BFu;      // frag grenade
+bool g_warWantedBackup = false;  // setting on and this war qualifies (gang-vs-gang, adopt + wanted_get present)
+int g_warBackupRadius = 200;     // snapshot: scan / order radius around the player
+int g_warBustersPct = 25;        // snapshot: 0, 25 or 50 % of partner gang fighters roll as vehicle busters
+double g_backupTimer = 0.0;      // 1 Hz wanted pass timer
+double g_backupWantedAt = -1e9;  // g_elapsed when wanted_get was last > 0
+bool g_backupEpisode = false;    // assist window open (wanted > 0, or within the 5 s end delay)
+double g_backupOrderTimer = 0.0;
+size_t g_backupOrderCursor = 0;  // rotates the first fighter of each order pass so nobody starves the budget
+int g_backupStarts = 0, g_backupCopsAdopted = 0, g_backupCopsKilled = 0, g_backupCopsReleased = 0;
+int g_backupOrders = 0, g_backupBusterOrders = 0;
+int g_backupBustersArmed = 0, g_backupBustersFallback = 0;
+double g_backupSeconds = 0.0;                                 // total time the backup was active this war
+int g_backupBusterCounter[kMaxFactions] = {};                 // deterministic per-faction roll (4th / 2nd)
+double g_backupAdoptWarnAt = -1e9, g_backupCapWarnAt = -1e9, g_backupReleaseWarnAt = -1e9;
+double g_backupArmWarnAt = -1e9;
+struct BusterArmCtx {
+    unsigned epoch = 0;
+    std::vector<KeroHandle> peds;
+};
+struct BusterArmResult {
+    unsigned epoch = 0;
+    int armed = 0;
+    int fallback = 0;
+};
+std::vector<KeroHandle> g_busterArmQueued;  // UI fiber only
+std::vector<BusterArmResult> g_busterArmResults;
+std::mutex g_busterArmMutex;
+std::atomic<bool> g_busterArmBusy{false};
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
@@ -2456,7 +2519,9 @@ void catchUpPass() {
     const float engage = float(g_engageRange);
     for (Fighter& f : g_fighters) {
         // 0.5.6: truce police are adopted ambient peds and are never despawned or reclaimed.
-        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing || f.truceCop) continue;
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing || f.truceCop ||
+            f.wantedCop)
+            continue;
         if (dist3(f.pos, g_zoneCentre) <= limit) continue;
         if (nearestEnemyDistance(f) <= engage) continue;  // engaged: it is where the fight is
         const KeroVec3 home =
@@ -2485,7 +2550,7 @@ void relocatePass() {
         // AA gunners and truce police (adopted: never despawned) are left alone until they unload. At most
         // kReclaimPerPass per pass (0.5.3).
         if (d > r * kReclaimFactor && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
-            !f.truceCop) {
+            !f.truceCop && !f.wantedCop) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
@@ -2642,6 +2707,7 @@ void drainPending() {
     for (Fighter& f : arrived) {
         // 0.5.6 police truce: a gang spawn arriving during a truce rolls the holdout chance before its side is set.
         if (g_truceActive && g_warPoliceTruce && !f.holdout && isGangFaction(f.faction)) f.holdout = truceRollHoldout();
+        f.buster = rollingBusterFor(f.faction);  // 0.5.8: vehicle-buster roll, once at Fighter creation
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
         g_fighters.push_back(f);
@@ -2991,6 +3057,7 @@ void convertCarCrew(CarRun& c) {
         f.faction = c.faction;
         f.type = carCrewType(c.faction);
         f.holdout = g_truceActive && g_warPoliceTruce && c.crewHoldout[i];  // 0.5.6: only a live truce keeps a crew holdout
+        f.buster = rollingBusterFor(c.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -3439,6 +3506,19 @@ int airCrewPending() {
 KeroHandle nearestEnemyPed(int faction, bool holdout, const KeroVec3& from, KeroVec3* atOut = nullptr) {
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestD = 1e9f;
+    // 0.5.8 wanted backup: partner factions go for live wanted cops before anything else.
+    if (backupAssistActive() && wantedAssistFaction(faction)) {
+        for (const Fighter& o : g_fighters) {
+            if (!o.alive || o.despawned || !o.wantedCop) continue;
+            const float d = dist3(from, o.pos);
+            if (d < bestD) {
+                bestD = d;
+                best = o.h;
+                if (atOut) *atOut = o.pos;
+            }
+        }
+        if (handleValid(best)) return best;
+    }
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned) continue;
         if (!areEnemiesEx(faction, holdout, o.faction, o.holdout)) continue;
@@ -3547,6 +3627,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         f.faction = a.faction;
         f.type = a.type;
         f.holdout = g_truceActive && g_warPoliceTruce && a.crewHoldout[i];  // 0.5.6: only a live truce keeps a crew holdout
+        f.buster = rollingBusterFor(a.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -4184,6 +4265,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         f.faction = t.faction;
         f.type = t.theme;
         f.holdout = g_truceActive && g_warPoliceTruce && t.crewHoldout[i];  // 0.5.6: only a live truce keeps a crew holdout
+        f.buster = rollingBusterFor(t.faction);  // 0.5.8 vehicle-buster roll
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -4655,6 +4737,7 @@ void convertMovingCrew(MovingSkirmish& s) {
             f.h = s.crew[c][i];
             f.faction = s.faction[c];
             f.type = carCrewType(s.faction[c]);
+            f.buster = rollingBusterFor(s.faction[c]);  // 0.5.8 vehicle-buster roll
             f.alive = true;
             f.configured = false;
             f.accuracy = randomAccuracy();
@@ -5808,7 +5891,7 @@ void updateAntiAir() {
         // recruit that used to hold a slot (recruits are never gunners; 0.5.2).
         for (int k = 0; k < crew.gunnerCount && k < 3;) {
             Fighter* f = fighterForHandle(crew.gunners[k]);
-            if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->holdout) {
+            if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->wantedCop || f->holdout) {
                 if (f) f->aaRole = false;
                 crew.gunners[k] = crew.gunners[crew.gunnerCount - 1];
                 crew.gunners[--crew.gunnerCount] = KeroHandle{};
@@ -5872,7 +5955,7 @@ void updateAntiAir() {
             for (size_t i = 0; i < g_fighters.size(); ++i) {
                 const Fighter& f = g_fighters[i];
                 // Never pick a recruit: it may be released at any time, so it must not hold a crew slot.
-                if (!f.alive || f.despawned || f.recruit || f.truceCop || f.holdout || f.faction != faction ||
+                if (!f.alive || f.despawned || f.recruit || f.truceCop || f.wantedCop || f.holdout || f.faction != faction ||
                     f.inVehicle || f.animal)
                     continue;
                 const float d = dist3(f.pos, air->pos);
@@ -5999,6 +6082,29 @@ void startWar() {
             logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (holdout sides not available)");
         else
             g_warPoliceTruce = true;
+    }
+    // 0.5.8 wanted backup: snapshot the live settings for this war. Same gang-vs-gang eligibility as the Police
+    // truce (no FT_LAW plan, at least two FT_GANG/FT_LOCAL factions) plus ped_adopt/ped_release and wanted_get.
+    g_warBackupRadius = kBackupRadiusChoices[clampInt(g_backupRadiusIdx, 0, 2)];
+    g_warBustersPct = kBusterChoices[clampInt(g_bustersIdx, 0, 2)];
+    g_warWantedBackup = false;
+    if (g_wantedBackup) {
+        bool hasLaw = false;
+        int gangPlans = 0;
+        for (int i = 0; i < g_planCount; ++i) {
+            if (g_plans[i].type == FT_LAW) hasLaw = true;
+            if (g_plans[i].type == FT_GANG || g_plans[i].type == FT_LOCAL) ++gangPlans;
+        }
+        if (hasLaw)
+            logLine(KEROSENE_LOG_INFO, "wanted backup: skipped this war (a law faction is in the war)");
+        else if (gangPlans < 2)
+            logLine(KEROSENE_LOG_INFO, "wanted backup: skipped this war (fewer than two gang factions)");
+        else if (!hasAdopt())
+            logLine(KEROSENE_LOG_INFO, "wanted backup: skipped this war (ped_adopt/ped_release not available)");
+        else if (!KEROSENE_API_HAS(g_api, wanted_get))
+            logLine(KEROSENE_LOG_INFO, "wanted backup: skipped this war (wanted_get not available)");
+        else
+            g_warWantedBackup = true;
     }
 
     const int perBase = 4 + g_intensity * 4;  // 4, 8, 12
@@ -6150,6 +6256,28 @@ void startWar() {
     g_truceSeconds = 0.0;
     g_truceRelFailLogged = false;
     g_truceReleaseWarnAt = g_truceAdoptWarnAt = g_truceCapWarnAt = g_truceStartWarnAt = -1e9;
+    // 0.5.8 wanted backup: fresh runtime state per war; only the snapshot above feeds it.
+    g_backupTimer = 0.0;
+    g_backupWantedAt = -1e9;
+    g_backupEpisode = false;
+    g_backupOrderTimer = 0.0;
+    g_backupOrderCursor = 0;
+    g_backupStarts = 0;
+    g_backupCopsAdopted = 0;
+    g_backupCopsKilled = 0;
+    g_backupCopsReleased = 0;
+    g_backupOrders = 0;
+    g_backupBusterOrders = 0;
+    g_backupBustersArmed = 0;
+    g_backupBustersFallback = 0;
+    g_backupSeconds = 0.0;
+    for (int i = 0; i < kMaxFactions; ++i) g_backupBusterCounter[i] = 0;
+    g_backupAdoptWarnAt = g_backupCapWarnAt = g_backupReleaseWarnAt = g_backupArmWarnAt = -1e9;
+    {
+        std::lock_guard<std::mutex> lock(g_busterArmMutex);
+        g_busterArmResults.clear();
+    }
+    g_busterArmQueued.clear();
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
@@ -6263,6 +6391,11 @@ void startWar() {
         logf(KEROSENE_LOG_INFO, "police truce on (need %d, holdouts %d%%)", g_warTruceNeed, g_warTruceHoldoutPct);
     else
         logLine(KEROSENE_LOG_INFO, "police truce off");
+    if (g_warWantedBackup)
+        logf(KEROSENE_LOG_INFO, "wanted backup on (radius %d m, vehicle busters %d%%, end delay %d s)",
+             g_warBackupRadius, g_warBustersPct, int(kBackupEndDelay));
+    else
+        logLine(KEROSENE_LOG_INFO, "wanted backup off");
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
          g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
          g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
@@ -6385,6 +6518,11 @@ void stopWar(const char* reason) {
     const bool movingOn = g_warMoving;            // 0.5.7: per-war snapshot for the moving summary line
     const int movingSent = g_movingSent, movingConverted = g_movingConverted;
     const int movingCarsBefore = g_movingCarsGone;
+    // 0.5.8: wanted backup counters for the summary (released is taken after the release below).
+    const bool backupOn = g_warWantedBackup;
+    const int backupStarts = g_backupStarts, backupAdopted = g_backupCopsAdopted, backupKilled = g_backupCopsKilled;
+    const int backupOrders = g_backupBusterOrders;
+    const double backupSeconds = g_backupSeconds;
 
     g_warActive = false;
     g_cancelSpawn = true;
@@ -6398,12 +6536,14 @@ void stopWar(const char* reason) {
     // 0.5.6 police truce: release adopted truce police (never despawned), drop holdout flags and put the normal
     // relation matrix back so the next war starts clean.
     stopTruce("war stopped");
+    releaseAllWantedCops("war stopped", false);  // 0.5.8: ped_release, entries kept despawned (cleanup skips them)
     // 0.5.3: snapshot the recruit counters after the release above, so recruits released because the war stopped
     // are counted in the summary (W4 said "released 0" while "recruit released (war stopped)" was logged).
     const int recruitsAdopted = g_recruitsAdopted, recruitsReleased = g_recruitsReleased;
     const int recruitsDied = g_recruitsDied;
     const int truceStarts = g_truceStarts, trucePoliceKilled = g_trucePoliceKilled,
               trucePoliceReleased = g_trucePoliceReleased;
+    const int backupReleased = g_backupCopsReleased;
     const double truceSeconds = g_truceSeconds;
     invalidateTransportPlaces();         // discard an in-flight places scan from this war
 
@@ -6517,6 +6657,10 @@ void stopWar(const char* reason) {
     if (truceEligible)
         logf(KEROSENE_LOG_INFO, "police truce: starts %d, active %.0f s, truce police killed %d, released %d",
              truceStarts, truceSeconds, trucePoliceKilled, trucePoliceReleased);
+    if (backupOn)
+        logf(KEROSENE_LOG_INFO,
+             "wanted backup: starts %d, active %.0f s, cops adopted %d, killed %d, released %d, buster orders %d",
+             backupStarts, backupSeconds, backupAdopted, backupKilled, backupReleased, backupOrders);
     logf(KEROSENE_LOG_INFO, "aa gunners %d, aircraft downed %d", aaGunners, aaDowned);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
@@ -6557,6 +6701,9 @@ bool wantsPlayer(int faction) {
 
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer) {
     if (wantsPlayer(f.faction) && withPlayer) return g_player;
+    // 0.5.8 wanted backup: partner-faction fighters prefer live wanted cops (busters: cops still in a vehicle).
+    const KeroHandle cop = chooseWantedCopTarget(f);
+    if (handleValid(cop)) return cop;
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestDist = 1e9f;
     for (const Fighter& other : g_fighters) {
@@ -6650,7 +6797,10 @@ void pollFighters() {
             // handle is already gone/untracked: do not hand it to despawnCorpses(), which could despawn a reused
             // handle. Release recruits through their normal path, then free our bookkeeping slot now.
             if (f.alive) {
-                if (f.truceCop) {
+                if (f.wantedCop) {
+                    // Adopted wanted cop: hand the (gone) handle back to Kerosene's release path, never despawn.
+                    releaseWantedCop(f, "lost", true);
+                } else if (f.truceCop) {
                     // Adopted truce police: hand the (gone) handle back to Kerosene's release path, never despawn.
                     releaseTruceCop(f, "lost", true);
                 } else if (f.recruit && !f.despawned) {
@@ -6679,7 +6829,10 @@ void pollFighters() {
             f.alive = false;
             f.hp = 0.f;
             f.deadSince = g_elapsed;
-            if (f.truceCop) {
+            if (f.wantedCop) {
+                // Adopted wanted cops are never despawned: hand them back to the game on death too.
+                releaseWantedCop(f, "died", true);
+            } else if (f.truceCop) {
                 // Adopted truce police are never despawned: hand them back to the game on death too.
                 releaseTruceCop(f, "died", true);
             } else if (f.recruit) {
@@ -7202,7 +7355,7 @@ void updateEscalation() {
     if (g_escUpgrade && hasGiveWeapon()) {
         int n = 0;
         for (Fighter& f : g_fighters) {
-            if (!f.alive || f.despawned || f.animal || f.truceCop) continue;  // 0.5.6: truce police keep their own loadout
+            if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop) continue;  // 0.5.6: truce police keep their own loadout
             queueArm(f.h, f.type);
             ++n;
         }
@@ -7606,7 +7759,8 @@ void startTruce(const KeroHandle* ambient, int ambientCount) {
     for (int i = 0; i < g_planCount; ++i)
         if (isGangFaction(i)) ++gangs;
     for (Fighter& f : g_fighters) {
-        if (!f.alive || f.despawned || f.animal || f.truceCop) continue;
+        // 0.5.8: wanted cops keep their police side and loadout through a truce too (holdout never applies).
+        if (!f.alive || f.despawned || f.animal || f.truceCop || f.wantedCop) continue;
         f.holdout = isGangFaction(f.faction) && truceRollHoldout();
         if (f.holdout) {
             ++holdouts;
@@ -7720,6 +7874,358 @@ void trucePass(double sinceLast) {
     } else {
         g_truceNoPoliceSec = 0.0;
     }
+}
+
+// ---- wanted backup + vehicle busters (0.5.8) -----------------------------------------------------
+// In a gang-vs-gang war, while the player is wanted, ambient law peds that come near the player (on foot or in a
+// pursuing car) are adopted as "wanted cops": Fighter entries on kPoliceFaction with wantedCop set, handed back
+// with ped_release and NEVER despawned (like truce police, but with their own counters and lifecycle). Partner
+// factions (wantedAssistFaction) go for wanted cops regardless of pursue/engage range while the backup is active;
+// vehicle busters prefer wanted cops still riding in a vehicle. Everything runs on the UI fiber in tickWar except
+// the buster re-arm job (worker: ped_give_weapon / ped_arm_set / ped_ammo_set).
+int wantedCopsAlive() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.wantedCop && f.alive && !f.despawned) ++n;
+    return n;
+}
+
+int wantedBustersAlive() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.buster && f.alive && !f.despawned && wantedAssistFaction(f.faction)) ++n;
+    return n;
+}
+
+// Partners: Watching -> every gang-type plan; Join faction A -> faction 0 only; Target -> none. Police and animals
+// are never partners (kPoliceFaction/kAnimalFaction are not gang plans).
+bool wantedAssistFaction(int faction) {
+    if (!g_warWantedBackup || !isGangFaction(faction)) return false;
+    if (g_role == 2) return false;
+    if (g_role == 1) return faction == 0;
+    return true;
+}
+
+// Backup active = assist window open (wanted > 0 or within the 5 s end delay) and no Police truce running.
+bool backupAssistActive() {
+    return g_warActive && g_warWantedBackup && g_backupEpisode && !g_truceActive;
+}
+
+void releaseWantedCop(Fighter& f, const char* why, bool died) {
+    if (!f.wantedCop || f.despawned) return;
+    if (g_api && handleValid(f.h)) {
+        if (hasAdopt()) {
+            const int32_t rc = g_api->ped_release(g_api->context, f.h);
+            if (rc != KEROSENE_OK && truceWarnDue(g_backupReleaseWarnAt)) {
+                logf(KEROSENE_LOG_WARNING, "backup: ped_release failed rc %d; the wanted cop entry is dropped anyway",
+                     int(rc));
+            }
+        } else if (f.homeSide) {
+            g_api->ped_set_side(g_api->context, f.h, f.homeSide);
+        }
+    }
+    removeBlip(f);
+    f.despawned = true;  // never handed to cleanupNow/despawnBatch
+    f.alive = false;
+    if (died) ++g_backupCopsKilled; else ++g_backupCopsReleased;
+    logf(KEROSENE_LOG_INFO, "backup: wanted cop %s (%s)", died ? "died" : "released", why);
+}
+
+// Release every wanted cop entry still in the fighter list (never despawns) and, with erase, drop the entries.
+int releaseAllWantedCops(const char* why, bool erase) {
+    int released = 0;
+    for (size_t i = 0; i < g_fighters.size();) {
+        Fighter& f = g_fighters[i];
+        if (!f.wantedCop) { ++i; continue; }
+        if (!f.despawned) {
+            releaseWantedCop(f, why, false);
+            ++released;
+        }
+        if (erase) {
+            g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
+    }
+    return released;
+}
+
+// Buster roll (deterministic per faction): 25 % -> every 4th gang fighter, 50 % -> every 2nd. Called once at
+// Fighter creation on the UI fiber, so the flag persists for that fighter's whole life. Cops and animals never roll.
+bool rollingBusterFor(int faction) {
+    if (!g_warWantedBackup || g_warBustersPct <= 0) return false;
+    if (!isGangFaction(faction) || faction < 0 || faction >= kMaxFactions) return false;
+    ++g_backupBusterCounter[faction];
+    const int every = g_warBustersPct >= 50 ? 2 : 4;
+    return (g_backupBusterCounter[faction] % every) == 0;
+}
+
+// Target pick for a partner fighter: nearest live wanted cop; busters first look among cops still in a vehicle.
+KeroHandle chooseWantedCopTarget(const Fighter& f) {
+    if (!wantedAssistFaction(f.faction) || !backupAssistActive()) return KEROSENE_HANDLE_NONE;
+    KeroHandle best = KEROSENE_HANDLE_NONE;
+    float bestD = 1e9f;
+    for (int pass = 0; pass < (f.buster ? 2 : 1); ++pass) {
+        for (const Fighter& o : g_fighters) {
+            if (!o.alive || o.despawned || !o.wantedCop) continue;
+            if (pass == 0 && f.buster && !o.inVehicle) continue;  // buster pass 0: cops in vehicles only
+            if (pass == 1 && o.inVehicle) continue;               // pass 1: cops on foot (pass 0 had none in cars)
+            const float d = dist3(f.pos, o.pos);
+            if (d < bestD) {
+                bestD = d;
+                best = o.h;
+            }
+        }
+        if (handleValid(best)) return best;
+    }
+    return best;
+}
+
+// Order-pass variant: wanted cops inside the backup radius of the player only (a cop beyond it is not newly
+// ordered). Busters still prefer cops in vehicles.
+KeroHandle chooseWantedCopInRadius(const Fighter& f, const KeroVec3& playerAt, float radius) {
+    KeroHandle best = KEROSENE_HANDLE_NONE;
+    float bestD = 1e9f;
+    for (int pass = 0; pass < (f.buster ? 2 : 1); ++pass) {
+        for (const Fighter& o : g_fighters) {
+            if (!o.alive || o.despawned || !o.wantedCop) continue;
+            if (dist3(o.pos, playerAt) > radius) continue;
+            if (pass == 0 && f.buster && !o.inVehicle) continue;
+            if (pass == 1 && o.inVehicle) continue;
+            const float d = dist3(f.pos, o.pos);
+            if (d < bestD) {
+                bestD = d;
+                best = o.h;
+            }
+        }
+        if (handleValid(best)) return best;
+    }
+    return best;
+}
+
+// Adopt ambient law peds around the player as wanted cops (on foot AND in vehicles: a pursuing cop car is the
+// point). Stops at `want`, the ped cap (KEROSENE_LIMIT) or the end of the scan.
+int adoptWantedPolice(const KeroVec3& at, int want) {
+    KeroHandle near[kBackupScanCap] = {};
+    const int found = int(g_api->peds_near(g_api->context, at, float(g_warBackupRadius), near, kBackupScanCap));
+    int adopted = 0, failed = 0, inCars = 0;
+    for (int i = 0; i < found && adopted < want; ++i) {
+        const KeroHandle h = near[i];
+        if (!handleValid(h) || isWarOwnedHandle(h)) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || info.alive != 1) continue;
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (info.category != KEROSENE_CATEGORY_LAW && !isLawGroup(info)) continue;
+        const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
+        if (rc == KEROSENE_LIMIT) {
+            if (truceWarnDue(g_backupCapWarnAt)) {
+                logf(KEROSENE_LOG_INFO, "backup: world-ped cap reached (%d owned); %d wanted cops adopted this pass",
+                     ownedPedCount(), adopted);
+            }
+            break;
+        }
+        if (rc != KEROSENE_OK) {
+            ++failed;
+            if (truceWarnDue(g_backupAdoptWarnAt))
+                logf(KEROSENE_LOG_WARNING, "backup: ped_adopt failed rc %d for an ambient law ped%s", int(rc),
+                     info.in_vehicle ? " in a vehicle" : "");
+            continue;
+        }
+        Fighter f{};
+        f.h = h;
+        f.faction = kPoliceFaction;
+        f.type = FT_LAW;
+        f.alive = true;
+        f.configured = false;
+        f.accuracy = randomAccuracy();
+        f.hp = float(info.health);
+        f.pos = info.pos;
+        f.inVehicle = info.in_vehicle != 0;
+        f.adopted = true;
+        f.truceCop = false;
+        f.wantedCop = true;
+        f.recruit = false;
+        f.buster = false;
+        f.homeSide = info.home_side;
+        f.model = info.model;
+        f.lastActivity = g_elapsed;
+        // Side -> g_sides[kPoliceFaction], war combat style, war accuracy, blip. Wanted cops keep their own
+        // weapons: no loadout, no finite-ammo cap, no ammo tracking, no recruit number.
+        configureFighter(f);
+        g_fighters.push_back(f);
+        ++adopted;
+        if (info.in_vehicle) ++inCars;
+    }
+    if (adopted > 0)
+        logf(KEROSENE_LOG_INFO, "backup: adopted %d law peds as wanted cops (%d in vehicles%s), %d alive", adopted,
+             inCars, failed ? ", some ped_adopt calls failed" : "", wantedCopsAlive());
+    return adopted;
+}
+
+// 1 Hz on the UI fiber (after trucePass). Wanted > 0 opens the assist window and stamps g_backupWantedAt; the
+// window stays open until kBackupEndDelay seconds pass with wanted == 0. Adoption runs only while wanted > 0,
+// outside a Police truce and below kBackupMaxCops / the ped cap; existing wanted cops stay during a truce (no
+// orders either) and are always released when the window closes.
+void wantedPass(double sinceLast) {
+    if (!g_warActive || !g_warWantedBackup || !g_api || !hasAdopt()) return;
+    const int wanted = g_api->wanted_get(g_api->context);
+    if (wanted > 0) g_backupWantedAt = g_elapsed;
+    const bool grace = wanted > 0 || (g_elapsed - g_backupWantedAt) <= kBackupEndDelay;
+    if (grace && !g_backupEpisode) {
+        g_backupEpisode = true;
+        ++g_backupStarts;
+        int partners = 0, busters = 0;
+        for (const Fighter& f : g_fighters) {
+            if (!f.alive || f.despawned || f.wantedCop || f.truceCop) continue;
+            if (!wantedAssistFaction(f.faction)) continue;
+            ++partners;
+            if (f.buster) ++busters;
+        }
+        logf(KEROSENE_LOG_INFO,
+             "backup: wanted level %d: partner fighters (%s) engage wanted cops (radius %d m, %d partners, %d busters)",
+             wanted, roleName(), g_warBackupRadius, partners, busters);
+    }
+    if (!g_backupEpisode) return;
+    g_backupSeconds += sinceLast;
+    if (!grace) {
+        g_backupEpisode = false;
+        const int released = releaseAllWantedCops("wanted cleared", true);
+        logf(KEROSENE_LOG_INFO, "backup: over after %.0f s: wanted cleared, %d wanted cops released, buster orders %d",
+             g_backupSeconds, released, g_backupBusterOrders);
+        return;
+    }
+    if (wanted <= 0 || g_truceActive) return;  // grace tail or Police truce: keep the cops, adopt/order nothing new
+    const int live = wantedCopsAlive();
+    if (live >= kBackupMaxCops) return;
+    const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
+    const int room = cap - ownedPedCount() - g_cleanupPending.load() - carCrewPending() - airCrewPending() -
+                     transportCrewPending() - movingCrewPending();
+    if (room <= 0) {
+        if (truceWarnDue(g_backupCapWarnAt))
+            logf(KEROSENE_LOG_INFO, "backup: no ped room for wanted cops (%d/%d owned), %d alive", ownedPedCount(),
+                 cap, live);
+        return;
+    }
+    KeroVec3 at{};
+    if (g_api->player_pos(g_api->context, &at) != KEROSENE_OK) at = g_zoneCentre;
+    adoptWantedPolice(at, std::min(kBackupMaxCops - live, room));
+}
+
+// Worker: arm one batch of partner-faction busters. Frag grenades first (slot 0), then the Hauners H-AT launcher
+// in hand (slot 1, capped under finite ammo like the AA launchers); if the launcher give fails or its hash is
+// blacklisted the ped falls back to ped_arm_set Heavy (which carries the launcher and stickies).
+void busterArmJob(void* user) {
+    BusterArmCtx* ctx = static_cast<BusterArmCtx*>(user);
+    if (!ctx) return;
+    BusterArmResult res;
+    res.epoch = ctx->epoch;
+    for (const KeroHandle& h : ctx->peds) {
+        if (!g_live || !g_api || !handleValid(h)) continue;
+        bool got = false;
+        const bool finite = warAmmoOn();
+        const int launcherAmmo = finite ? std::max(3, ammoBudget() / 12) : 20;
+        if (hasGiveWeapon() && !weaponHashBlacklisted(kBusterLauncherHash)) {
+            if (!weaponHashBlacklisted(kBusterFragHash))
+                weaponGiveAttempt(h, kBusterFragHash, kBusterFragAmmo, 0, "Buster", 1);
+            got = weaponGiveAttempt(h, kBusterLauncherHash, launcherAmmo, 1, "Buster", 0);
+        }
+        if (got) {
+            if (finite) applyFiniteAmmo(h, launcherAmmo);  // in-hand launcher (weapon 0), capped
+            ++res.armed;
+        } else {
+            g_api->ped_arm_set(g_api->context, h, 2);  // Heavy loadout fallback
+            ++res.fallback;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_busterArmMutex);
+        g_busterArmResults.push_back(res);
+    }
+    delete ctx;
+}
+
+// Every kBackupOrderInterval seconds on the UI fiber: drain buster arm results, queue partner busters that still
+// need their launcher (one worker batch at a time), then issue ped_fight orders from partner fighters onto wanted
+// cops. Orders are gated by the backup radius around the player (the partner fighter AND the wanted cop must be
+// inside it) and ignore pursue/engage range; at most kBackupOrderBudget orders per pass, rotating the start.
+void backupOrderPass() {
+    {
+        std::vector<BusterArmResult> results;
+        {
+            std::lock_guard<std::mutex> lock(g_busterArmMutex);
+            results.swap(g_busterArmResults);
+        }
+        for (const BusterArmResult& r : results) {
+            g_busterArmBusy = false;
+            if (!g_live || r.epoch != g_warEpoch.load()) continue;  // stale job from an earlier war/episode
+            g_backupBustersArmed += r.armed;
+            g_backupBustersFallback += r.fallback;
+            if (r.armed > 0)
+                logf(KEROSENE_LOG_INFO, "backup: armed %d busters (Hauners H-AT + frag grenades)", r.armed);
+            if (r.fallback > 0 && truceWarnDue(g_backupArmWarnAt))
+                logf(KEROSENE_LOG_WARNING, "backup: %d buster(s) fell back to the Heavy loadout (launcher give failed)",
+                     r.fallback);
+        }
+    }
+    if (!backupAssistActive() || !g_api) return;
+    KeroVec3 playerAt{};
+    if (g_api->player_pos(g_api->context, &playerAt) != KEROSENE_OK) playerAt = g_zoneCentre;
+    const float radius = float(g_warBackupRadius);
+    for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop) continue;
+        if (!f.buster || f.busterArmed || !wantedAssistFaction(f.faction)) continue;
+        f.busterArmed = true;
+        g_busterArmQueued.push_back(f.h);
+    }
+    if (!g_busterArmBusy && !g_busterArmQueued.empty()) {
+        const size_t n = std::min(g_busterArmQueued.size(), size_t(kBusterBatch));
+        BusterArmCtx* ctx = new BusterArmCtx;
+        ctx->epoch = g_warEpoch.load();
+        ctx->peds.assign(g_busterArmQueued.begin(), g_busterArmQueued.begin() + std::ptrdiff_t(n));
+        if (g_api->post_job(g_api->context, "Ped War: arm busters", busterArmJob, ctx) == KEROSENE_OK) {
+            g_busterArmQueued.erase(g_busterArmQueued.begin(), g_busterArmQueued.begin() + std::ptrdiff_t(n));
+            g_busterArmBusy = true;
+        } else {
+            for (Fighter& f : g_fighters) {
+                for (const KeroHandle& h : ctx->peds)
+                    if (!f.despawned && sameHandle(f.h, h)) {
+                        f.busterArmed = false;
+                        break;
+                    }
+            }
+            delete ctx;
+            g_busterArmQueued.clear();
+            if (truceWarnDue(g_backupArmWarnAt))
+                logLine(KEROSENE_LOG_WARNING, "backup: buster arm job not queued (worker queue full)");
+        }
+    }
+    if (wantedCopsAlive() <= 0) return;
+    const size_t total = g_fighters.size();
+    if (total == 0) return;
+    int orders = 0;
+    size_t lastIdx = g_backupOrderCursor % total;
+    for (size_t k = 0; k < total && orders < kBackupOrderBudget; ++k) {
+        const size_t idx = (g_backupOrderCursor + k) % total;
+        Fighter& f = g_fighters[idx];
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.truceCop || f.wantedCop) continue;
+        if (!wantedAssistFaction(f.faction)) continue;
+        if (dist3(f.pos, playerAt) > radius) continue;
+        const KeroHandle target = chooseWantedCopInRadius(f, playerAt, radius);
+        if (!handleValid(target)) continue;
+        g_api->ped_fight(g_api->context, f.h, target);
+        ++orders;
+        ++g_backupOrders;
+        lastIdx = idx;
+        if (f.buster) {
+            for (const Fighter& o : g_fighters)
+                if (o.alive && !o.despawned && o.wantedCop && sameHandle(o.h, target)) {
+                    if (o.inVehicle) ++g_backupBusterOrders;  // buster order onto a cop still in a vehicle
+                    break;
+                }
+        }
+    }
+    if (orders > 0) g_backupOrderCursor = (lastIdx + 1) % total;
 }
 
 void recruitPass() {
@@ -7868,6 +8374,7 @@ void recruitPass() {
         f.lastActivity = g_elapsed;
         f.recruitNo = ++g_recruitSerial;  // 0.5.3: every adopted ped gets a stable, gap-free number
         f.holdout = hold;
+        f.buster = rollingBusterFor(f.faction);  // 0.5.8 vehicle-buster roll (gang recruits only; law/animal never)
         if (adopted) configureFighter(f);
         if (adopted && g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: adopted recruit ran with a budget
         g_fighters.push_back(f);
@@ -7958,11 +8465,28 @@ void tickWar(double dt) {
             g_truceTimer = 0.0;
             trucePass(truceDt);
         }
+        // 0.5.8 wanted backup: 1 Hz wanted pass after the truce pass (a truce starting this tick defers it), and
+        // the partner order / buster arm pass every kBackupOrderInterval seconds.
+        g_backupTimer += dt;
+        if (g_backupTimer >= 1.0) {
+            const double backupDt = g_backupTimer;
+            g_backupTimer = 0.0;
+            wantedPass(backupDt);
+        }
+        if (g_warWantedBackup) {
+            g_backupOrderTimer += dt;
+            if (g_backupOrderTimer >= kBackupOrderInterval) {
+                g_backupOrderTimer = 0.0;
+                backupOrderPass();
+            }
+        }
         // 0.5.5 finite ammo: every tick, at most kAmmoChecksPerTick cheap ped_ammo_get calls (round robin).
         if (g_warFiniteAmmo) ammoEmptyPass();
     }
 
-    if (g_keepWanted && g_wantedWasZero && g_wantedTimer >= 1.0) {
+    // 0.5.8: Keep wanted down is suppressed for the whole war when the wanted backup is armed: clearing wanted
+    // would close the backup window the war is built around. The menu setting itself is untouched.
+    if (g_keepWanted && g_wantedWasZero && !g_warWantedBackup && g_wantedTimer >= 1.0) {
         g_wantedTimer = 0.0;
         g_api->wanted_clear(g_api->context);
         ++g_wantedClears;
@@ -7994,19 +8518,26 @@ void tickWar(double dt) {
         const int truceOn = g_truceActive ? 1 : 0;
         const int trucePol = trucePoliceAlive();
         const int truceHold = truceHoldoutsAlive();
+        // 0.5.8 wanted backup: active flag, live wanted cops, live partner-faction busters.
+        const int backupTelOn = (g_warWantedBackup && g_backupEpisode) ? 1 : 0;
+        const int backupTelCops = wantedCopsAlive();
+        const int backupTelBusters = wantedBustersAlive();
         if (g_warEscalation)
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d, "
+                 "backup %d wanted %d cops %d busters %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
                  g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
-                 truceHold);
+                 truceHold, backupTelOn, wanted, backupTelCops, backupTelBusters);
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d, "
+                 "backup %d wanted %d cops %d busters %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold);
+                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold,
+                 backupTelOn, wanted, backupTelCops, backupTelBusters);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
@@ -8150,6 +8681,7 @@ void KEROSENE_CALL onCleanNow(void*) {
     // 0.5.6 police truce: defensive - an idle Clean Now must never hand adopted truce police to cleanupNow.
     g_truceActive = false;
     releaseAllTrucePolice("cleanup", false);
+    releaseAllWantedCops("cleanup", false);  // 0.5.8: ped_release, entries kept despawned (never despawned here)
     for (Fighter& f : g_fighters) f.holdout = false;
     std::vector<Fighter> leftovers;
     leftovers.swap(g_fighters);
@@ -8206,6 +8738,10 @@ void KEROSENE_CALL onTruceHoldouts(void*, int32_t value) { g_truceHoldoutIdx = c
 void KEROSENE_CALL onMovingWar(void*, int32_t value) { g_movingWar = value ? 1 : 0; }
 void KEROSENE_CALL onMovingSpacing(void*, int32_t value) { g_movingSpacingIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onMovingLead(void*, int32_t value) { g_movingLeadIdx = clampInt(value, 0, 2); }
+// 0.5.8 wanted backup + vehicle busters rows (snapshotted in startWar, so changes take effect next war).
+void KEROSENE_CALL onWantedBackup(void*, int32_t value) { g_wantedBackup = value ? 1 : 0; }
+void KEROSENE_CALL onBackupRadius(void*, int32_t value) { g_backupRadiusIdx = clampInt(value, 0, 2); }
+void KEROSENE_CALL onBusters(void*, int32_t value) { g_bustersIdx = clampInt(value, 0, 2); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
 // 0.5.5 finite ammo rows. 0.5.5 review (M2): the settings are frozen for a war (snapshot in startWar), so
 // changing Finite Ammo, Ammo per Fighter or When Empty mid-war takes effect next war; nothing in a running war
@@ -8309,6 +8845,8 @@ const char* const kPoliceNeededOptions[] = {"2 police", "4 police", "6 police", 
 const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
 const char* const kMovingSpacingOptions[] = {"15 s", "20 s", "30 s"};
 const char* const kMovingLeadOptions[] = {"140 m", "180 m", "220 m"};
+const char* const kBackupRadiusOptions[] = {"150 m", "200 m", "250 m"};
+const char* const kBusterOptions[] = {"0%", "25%", "50%"};
 
 void buildMenus() {
     void* ctx = g_api->context;
@@ -8411,6 +8949,18 @@ void buildMenus() {
         saveItem(g_api->add_list(ctx, g_factionsMenu, "Skirmish lead",
                                  "How far ahead of your vehicle skirmishes spawn. Takes effect next war.",
                                  kMovingLeadOptions, 3, g_movingLeadIdx, onMovingLead, nullptr));
+        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Wanted backup",
+                                   "Gang-vs-gang wars only: while you are wanted, nearby police are adopted as backup "
+                                   "targets for your partner gangs (Keep wanted down pauses). Takes effect next war.",
+                                   g_wantedBackup, onWantedBackup, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Backup radius",
+                                 "How far around the player police are adopted and partners engage them. Takes effect "
+                                 "next war.",
+                                 kBackupRadiusOptions, 3, g_backupRadiusIdx, onBackupRadius, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Vehicle busters",
+                                 "Share of partner gang fighters that carry a launcher for police cars. Takes effect "
+                                 "next war.",
+                                 kBusterOptions, 3, g_bustersIdx, onBusters, nullptr));
     }
 
     if (g_combatMenu) {
@@ -8604,6 +9154,27 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_warPoliceTruce = false;
     g_warTruceNeed = 4;
     g_warTruceHoldoutPct = 25;
+    // 0.5.8 wanted backup runtime state starts clean; the saved settings are clamped below.
+    g_warWantedBackup = false;
+    g_warBackupRadius = 200;
+    g_warBustersPct = 25;
+    g_backupTimer = 0.0;
+    g_backupWantedAt = -1e9;
+    g_backupEpisode = false;
+    g_backupOrderTimer = 0.0;
+    g_backupOrderCursor = 0;
+    g_backupStarts = g_backupCopsAdopted = g_backupCopsKilled = g_backupCopsReleased = 0;
+    g_backupOrders = g_backupBusterOrders = 0;
+    g_backupBustersArmed = g_backupBustersFallback = 0;
+    g_backupSeconds = 0.0;
+    for (int i = 0; i < kMaxFactions; ++i) g_backupBusterCounter[i] = 0;
+    g_backupAdoptWarnAt = g_backupCapWarnAt = g_backupReleaseWarnAt = g_backupArmWarnAt = -1e9;
+    {
+        std::lock_guard<std::mutex> lock(g_busterArmMutex);
+        g_busterArmResults.clear();
+    }
+    g_busterArmQueued.clear();
+    g_busterArmBusy = false;  // a result still in flight from before is dropped by its epoch stamp
     // 0.5.7 moving war runtime state starts clean; the saved settings are clamped below.
     for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
     {
@@ -8689,6 +9260,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_movingWar = g_movingWar ? 1 : 0;
     g_movingSpacingIdx = clampInt(g_movingSpacingIdx, 0, 2);
     g_movingLeadIdx = clampInt(g_movingLeadIdx, 0, 2);
+    g_wantedBackup = g_wantedBackup ? 1 : 0;
+    g_backupRadiusIdx = clampInt(g_backupRadiusIdx, 0, 2);
+    g_bustersIdx = clampInt(g_bustersIdx, 0, 2);
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;
@@ -8720,7 +9294,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.7-dev: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.8-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -8737,6 +9311,7 @@ void addonShutdown() {
         // before the remaining fighters go through cleanupNow.
         g_truceActive = false;
         releaseAllTrucePolice("addon shutdown", false);
+        releaseAllWantedCops("addon shutdown", false);  // 0.5.8: ped_release, entries kept despawned
         for (Fighter& f : g_fighters) f.holdout = false;
         std::vector<Fighter> doomed;
         doomed.swap(g_fighters);
@@ -8765,6 +9340,11 @@ void addonShutdown() {
     }
     g_fighters.clear();
     g_warActive = false;
+    g_warWantedBackup = false;
+    g_backupEpisode = false;
+    g_backupTimer = 0.0;
+    g_backupOrderTimer = 0.0;
+    g_busterArmQueued.clear();
     g_warMoving = false;
     g_movingRolling = false;
     g_truceActive = false;
@@ -8789,7 +9369,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.7-dev");
+    std::snprintf(out->version, sizeof out->version, "0.5.8-dev");
     return KEROSENE_OK;
 }
 

@@ -19,8 +19,8 @@ aircraft and boats.
 - [Menu](#menu)
 - [How it fights](#how-it-fights)
 - [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements)
-- [Escalation](#escalation), [Finite ammo](#finite-ammo), [Police truce](#police-truce) and
-  [Moving war](#moving-war)
+- [Escalation](#escalation), [Finite ammo](#finite-ammo), [Police truce](#police-truce),
+  [Moving war](#moving-war) and [Wanted backup](#wanted-backup)
 - [World-ped cap](#world-ped-cap) and [Logging](#logging)
 - [Known limits / World API gaps](#known-limits--world-api-gaps)
 - [FAQ](#faq)
@@ -34,7 +34,7 @@ Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stage
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.7-dev** (a development build; tagged releases are on the
+Current version: **0.5.8-dev** (a development build; tagged releases are on the
 [Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
@@ -72,6 +72,9 @@ and safety caps are all menu settings and are saved between sessions.
   gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
 - **Moving war (0.5.7-dev, off by default)** - in Follow-player mode, driving fast makes rival cars and crews clash
   on the road ahead while foot, car and transport waves pause. See [Moving war](#moving-war).
+- **Wanted backup and vehicle busters (0.5.8-dev, off by default)** - in a gang-vs-gang war, police that come for
+  you while wanted are adopted as backup targets; your partner gangs turn launchers on their cars. See
+  [Wanted backup](#wanted-backup).
 - **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
 - **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
   despawns or releases the peds, cars, aircraft and blips Ped War owns.
@@ -253,6 +256,16 @@ Addons > Ped War
                                        rolling skirmishes (default 20 s; takes effect next war)
     Skirmish lead                      140 m | 180 m | 220 m ahead of your vehicle
                                        (default 180 m; takes effect next war)
+    Wanted backup                      gang-vs-gang only: while you are wanted, nearby
+                                       police become backup targets for your partner
+                                       gangs (default off; takes effect next war; see
+                                       "Wanted backup")
+    Backup radius                      150 m | 200 m | 250 m around the player for
+                                       adopting police and partner orders (default 200 m;
+                                       takes effect next war)
+    Vehicle busters                    0% | 25% | 50% of partner gang fighters carry a
+                                       launcher for police cars (default 25%; takes
+                                       effect next war)
   Combat >
     Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
     Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
@@ -715,6 +728,63 @@ is only used before the first usable delta); the land check and the road queries
 water or a bridge can still let a boat or a plane through; **not verified in-game yet** - 0.5.7-dev is
 build-validated only.
 
+## Wanted backup
+
+**Factions > Wanted backup** (default **off**) makes the police that respond to you while wanted part of a
+gang-vs-gang war. It is snapshotted at war start, so changing it takes effect next war.
+
+- **Wanted backup**: on/off (default off).
+- **Backup radius**: 150, 200 or 250 m around the player (default 200 m). Police are only adopted inside it and
+  partner fighters only get backup orders while they and the wanted cop are inside it.
+- **Vehicle busters**: 0, 25 or 50 % of partner gang fighters (default 25 %) carry an anti-vehicle launcher.
+
+Eligibility: the same gang-vs-gang test as the Police truce (no law faction in the war, at least two gang/local
+factions), plus `ped_adopt`/`ped_release` and `wanted_get` in the World API. When the toggle is on but the war does
+not qualify, the war log says `wanted backup: skipped this war (reason)` and `wanted backup off`; when it arms, the
+war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s)`.
+
+**Keep wanted down pauses.** While the wanted backup is armed for a war, the `Keep wanted down` clearing is
+suppressed for the whole war (clearing wanted would close the backup window the feature is built around). The menu
+setting itself is untouched and applies again next war.
+
+**How it works.** Once per second the mod reads `wanted_get()`. As soon as you are wanted, ambient police inside
+the backup radius are adopted with `ped_adopt` (never despawned) as tracked "wanted cops" alongside the war's own
+fighters, up to 6 alive at once and only while the ped budget has room; police already in pursuer cars are included.
+The backup stays active while you are wanted and for 5 s after wanted drops to 0 (the end delay), then the wanted
+cops are handed back with `ped_release`. Dying or vanishing wanted cops go through the same release path, and the
+Clean up now / Stop war / shutdown paths release all of them before the normal cleanup.
+
+**Who fights the police.** Partner gangs depend on your role: **Watching** - every gang faction in the war; **Join
+faction A** - faction A only; **Target** - nobody (the police are not your enemies either: player relations are
+untouched). Partner-faction fighters prefer live wanted cops when they choose a target (spawns, waves and pursuit
+included) and get direct `ped_fight` orders while the backup is active, ignoring Pursue enemies and Engage range;
+the backup radius around the player is the only range gate. Orders are issued in passes every 2 s with a budget of
+14 orders, rotated so no fighter starves. Non-partner gangs keep the normal relation matrix and get no orders.
+
+**Vehicle busters.** At creation, each partner-faction fighter is rolled as a buster with the chosen share
+(deterministic per faction: 25 % is every 4th fighter, 50 % every 2nd). A worker job gives busters the Hauners H-AT
+launcher and frag grenades; if the give fails the buster falls back to the Heavy loadout (`ped_arm_set` tier 2).
+Under Finite Ammo the launcher is capped to the same in-hand launcher ammo the anti-air gunners use. Busters prefer
+wanted cops that are still in a vehicle and fire at the ped, never at a car handle. When a wanted cop's car
+disappears or they get out, the next target pick simply treats them as ordinary wanted cops.
+
+**Police truce deferral.** Wanted cops are not truce police: the truce never counts, releases or restarts them, and
+they keep their flag through truce start and end. While a truce is active the backup issues no adoption and no
+orders; already adopted wanted cops stay tracked, their release and expiry still runs, and the backup resumes when
+the truce ends.
+
+Logs: `backup: adopted N law peds as wanted cops (...)`, `backup: wanted level L: partner fighters (...) engage
+wanted cops (...)`, `backup: wanted cop died|released (reason)`, `backup: over after T s: ...`, `backup: armed N
+busters (...)`, rate-limited `backup: ...` warnings and `backup: orders ...`; the 5 s telemetry line adds
+`backup A wanted W cops C busters B` and the war-end summary adds `wanted backup: starts S, active T s, cops adopted
+A, killed K, released R, buster orders N` when the war started with it armed.
+
+Limitations: the launcher and frag hashes are whatever Kerosene accepts - a rejected hash is blacklisted and the
+buster falls back to the Heavy loadout; "in a vehicle" comes from `ped_info().in_vehicle`, so a cop who is still
+targeted while climbing out or getting in can be shot at on foot; busters and orders only act on peds the mod
+already tracks (cops adopted before the backup ends); the backup is not verified in-game yet - 0.5.8-dev is
+build-validated only.
+
 ## World-ped cap
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
@@ -786,6 +856,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   budget, vehicle limit, no rival pair, `moving: no road node ahead`, `moving: no road node 8-20 m from the first
   for the rival car` and a land-check hold-off. The war-end summary adds `moving skirmishes sent N, crews converted
   M, cars despawned K` when the war started with Moving war on.
+- Wanted backup (0.5.8-dev): the war-start settings line adds `wanted backup on (radius R m, vehicle busters P%,
+  end delay 5 s)` or `wanted backup off` (plus `wanted backup: skipped this war (reason)` when the toggle is on but
+  the war or the World API does not qualify); `backup: adopted N law peds as wanted cops (...)`, `backup: wanted
+  level L: ...`, `backup: wanted cop died|released (reason)`, `backup: over after T s: ...`, `backup: armed N
+  busters (...)` and rate-limited `backup: ...` warnings. The 5 s telemetry line adds `backup A wanted W cops C
+  busters B`; the war-end summary adds `wanted backup: starts S, active T s, cops adopted A, killed K, released R,
+  buster orders N` when the war started with it armed.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped.

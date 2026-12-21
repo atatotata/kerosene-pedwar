@@ -7,6 +7,38 @@ the custom Kerosene World API fork (fork addon ABI 1.6, minor 6, rebased on
 upstream Kerosene 0.14.2-alpha); it runs on older World API builds too, where the Finite Ammo rows show as
 unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requirement stub and stays inert.
 
+## [Unreleased] - 0.5.8-dev
+
+### Added
+
+- Wanted backup + vehicle busters (**Factions > Wanted backup**, off by default; **Backup radius** 150/200/250 m,
+  default 200 m; **Vehicle busters** 0/25/50 %, default 25 %; all saved and snapshotted at war start, "takes effect
+  next war"): in a gang-vs-gang war (same eligibility as the Police truce plus `ped_adopt`/`ped_release` and
+  `wanted_get`), the war log says `wanted backup on (radius R m, vehicle busters P%, end delay 5 s)` or
+  `wanted backup off` (with a `skipped this war (reason)` line when the toggle is on but ineligible). While armed,
+  Keep wanted down pauses for the whole war (`wanted_clear` suppression only; the menu setting is untouched).
+- Wanted cop adoption: a 1 Hz `wantedPass` on the UI fiber reads `wanted_get()`, adopts ambient law peds inside the
+  backup radius with `ped_adopt` (including police already in pursuer cars, up to 6 alive and only with ped-budget
+  room) as tracked wanted cops alongside the war's fighters, keeps the backup active for a 5 s end delay after
+  wanted drops to 0, then hands them back with `ped_release` (never despawned; dying or vanishing wanted cops use
+  the same release path in `pollFighters`). Wanted cops are a separate flag from truce police: the Police truce
+  never counts, releases or restarts them, adoption and orders are deferred while a truce is active, and release
+  plus expiry always run. Stop war, Clean up now and addon shutdown release all of them before cleanup.
+- Partner orders: partner gangs are every gang faction in the war for Watching, faction A only for Join faction A,
+  and none for Target. Partner fighters prefer live wanted cops when choosing targets (spawns, waves, pursuit) and
+  get direct `ped_fight` orders every 2 s (budget 14, rotated), ignoring Pursue enemies and Engage range, gated
+  only by the backup radius around the player and `!g_truceActive`.
+- Vehicle busters: the chosen share of partner gang fighters (deterministic per faction: 25 % every 4th, 50 %
+  every 2nd) is rolled once at Fighter creation (foot spawns, car/air/transport crews, recruits, moving-war crews).
+  A worker job gives them the Hauners H-AT launcher (0x1FEF3CBD) and frag grenades (0xC24E18BF); a give failure
+  falls back to `ped_arm_set` tier 2 (Heavy). Under Finite Ammo the launcher is capped with the same in-hand
+  launcher ammo as the anti-air gunners. Busters prefer wanted cops that are still in a vehicle and target the ped
+  handle, never a vehicle handle.
+- Telemetry: the 5 s line adds `backup A wanted W cops C busters B`; the war-end summary adds `wanted backup:
+  starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
+  Rate-limited `backup: ...` warnings reset each war. Existing World API only; header and VENDORED unchanged;
+  static validation only (not verified in-game).
+
 ## [Unreleased] - 0.5.7-dev
 
 ### Added
