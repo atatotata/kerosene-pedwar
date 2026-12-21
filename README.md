@@ -4,7 +4,7 @@ A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction w
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.5**.
+Current version: **0.5.6-dev**.
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
 still loads — it declares addon ABI minor 1, never the header's 6 — but every World API field fails
@@ -166,6 +166,15 @@ Addons > Ped War
     Spawn near cover                   prefer spots shielded from the nearest enemy;
                                        may be slightly slower (default off; needs a
                                        newer Kerosene, else an info row says so)
+    Police truce                       gang-vs-gang wars only: enough ambient police in
+                                       the zone make the gangs hold fire while a share of
+                                       each gang keeps fighting (default off; takes effect
+                                       next war; see "Police truce")
+    Police needed                      2 police | 4 police | 6 police | 8 police ambient
+                                       police in the zone to trigger (default 4; takes
+                                       effect next war)
+    Truce holdouts                     0% | 10% | 25% | 40% of each gang keeps fighting
+                                       during a truce (default 25%; takes effect next war)
   Combat >
     Pursue enemies                     move out-of-range or idle fighters toward the enemy (default off)
     Engage range                       stop chasing and fight inside this distance, 20-80 m (default 35)
@@ -490,6 +499,64 @@ tracks one entry per ped (setting a ped again replaces its track), and its track
   war (every arm site, resupply, the melee queues and the empty pass read only the snapshot); changing them
   mid-war takes effect next war. Restores always untrack, whatever the snapshot was.
 
+## Police truce
+
+**Factions > Police truce** (default **off**) is an optional truce for gang-vs-gang wars, set up by three saved
+settings snapshotted at war start (changing them mid-war takes effect next war):
+
+- **Police truce**: on/off (default off).
+- **Police needed**: 2, 4, 6 or 8 ambient police in the area to trigger (default 4).
+- **Truce holdouts**: 0%, 10%, 25% or 40% of each gang keeps fighting during the truce (default 25%).
+
+When it applies: the snapshot is on, the war has no law faction among its plans (formations without a law plan
+qualify: Gangs and Random; Gangs vs Police never does), at least two gang-type factions (gang or local) are in the
+war, and the World API has `ped_adopt`/`ped_release`. Otherwise the war runs normally and the war-start log says
+`police truce off` (plus one `police truce: skipped this war (...)` line when the toggle was on but the war did
+not qualify).
+
+- **Area and detection**: once a second a scan looks for living ambient law peds (category LAW or a ped whose
+  side or home group is the COP police group) inside the war zone circle (zone centre, zone radius), capped at
+  the nearest 64 found. Peds the war already owns are not counted: living fighters, queued spawns, car, air and
+  transport crews, the player, bodyguards, and truce police already adopted. Own police-car crews and already
+  adopted truce police therefore never count as "ambient".
+- **Truce start**: when at least **Police needed** ambient police are in the area and the 20 s cooldown after a
+  previous truce has elapsed, each of them is adopted with `ped_adopt` (up to the 48-ped world cap; a
+  `KEROSENE_LIMIT` stops the adoption for that pass and is logged once, and a truce does not start if none could
+  be adopted). They become `Fighter` entries on the police side (`kPoliceFaction`, the existing police
+  pseudo-faction that already counts in alive/dead telemetry and the end summary) marked as truce police. They are
+  adopted peds: they are never despawned. On death, on truce end, on war stop and on addon shutdown their
+  surviving handle is handed back with `ped_release` (original side and tasks restored). They are not recruits: no
+  recruit counters, no arm or ammo queue entries, never anti-air gunners, never relocated or caught up. While a
+  truce is active, further ambient police found by the 1 Hz scan are adopted as truce reinforcements while the
+  cap allows (logged, rate-limited).
+- **Holdouts**: at truce start every living fighter of each gang faction is rolled once against **Truce
+  holdouts**; the rolled ones become holdout fighters and are moved with `ped_set_side` to a per-gang holdout
+  side (`pedwar_holdout_<gang>`; four extra addon sides, ten owned sides in total, within Kerosene's 16-side
+  limit). New spawns, recruits, and car, air and transport crews converted during the truce roll the same chance
+  and get the holdout side through one shared side helper. With 0% no holdout side is used.
+- **Relations during the truce** (applied with `side_relation` in both directions for every owned pair, since the
+  native relationship call is one-way): gang main side vs gang main side NEUTRAL; holdout vs holdout (different
+  gangs) HATE; holdout vs any main side NEUTRAL; holdout vs police HATE; main vs police HATE; police and animals
+  HATE everything. Both the game's own AI and Ped War's targeting read these.
+- **Targeting during the truce**: gang main fighters treat only the police as enemies (not other gangs, not
+  holdouts); holdout fighters treat other gangs' holdouts and the police as enemies (not mains); police are
+  enemies of every gang side. Retargeting, squad and individual pursuit, stalemate pushes and transport, car and
+  air crew orders all go through the holdout-aware enemy test; each holdout group gets its own squad target and
+  pursuit state. Pursuit memos and episodes and all squad targets are reset when a truce starts and again when
+  it ends, so no stale stall or cooldown blocks either side. Holdout fighters are dropped from anti-air gunner
+  duty while they are holdouts. The police side is already in the pursuit and stalemate faction list while any
+  truce police are alive.
+- **Truce end**: when no living truce police remain and the ambient count has been 0 for 3 s continuously
+  (hysteresis), the truce ends: the normal relation matrix is restored, holdout flags are cleared and living
+  fighters are put back on their faction sides, any surviving adopted truce police are released (`ped_release`,
+  entries removed without despawn), pursuit state is reset and the 20 s cooldown starts. Stopping the war
+  releases truce police and reverts relations too; the next war starts clean.
+- **Limitations**: ambient law peds adopted by another addon or in the player's group cannot be adopted and are
+  skipped; only peds inside the zone radius are seen (a zone larger than the scan's 64-handle window only sees
+  the nearest 64); the 48-ped world cap is shared with the war's own fighters, so a nearly full cap leaves no
+  room for truce police; the truce does not stop the game's wanted system or scripted police, only the war's own
+  factions. Not verified in-game yet.
+
 ## World-ped cap
 
 Kerosene allows 48 owned world peds per addon (`KEROSENE_MAX_WORLD_PEDS`). The World API has no getter, so the
@@ -545,6 +612,13 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   to at most one warning per 10 s per reason, and a `KEROSENE_UNSUPPORTED` answer on a set is logged once per
   session. The 5 s telemetry line adds `ammo empty N, resupplied M (budget B)` and the war-end summary adds
   `pedwar: ammo: budget B rounds, empty N, resupplied M` when the war started with Finite Ammo on.
+- Police truce (0.5.6-dev): the war-start settings line adds `police truce on (need K, holdouts H%)` or
+  `police truce off` (and `police truce: skipped this war (...)` when the toggle was on but the war did not
+  qualify); `pedwar: truce: N ambient police in the area (need K): F gangs pause, H holdouts keep fighting` on
+  truce start; `pedwar: truce over after T s: ...` on truce end; `truce police: died|released (reason)` per truce
+  police ped; relation failures log once per war. The 5 s telemetry line adds `truce A police P holdouts H` and
+  the war-end summary adds `police truce: starts S, active T s, truce police killed K, released R` when the war
+  started with the truce enabled.
 - Recruits: `recruit N: adopted law|gang ped for faction f (ped_adopt|limited)` and
   `recruit N: released|died (reason)` with a stable per-war sequence number, plus one `recruit scan: ...`
   rejection tally per war from the first scan that finds any ped.

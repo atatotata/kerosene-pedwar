@@ -21,6 +21,10 @@ constexpr int kMaxFactions = 4;
 constexpr int kAnimalFaction = 4;
 constexpr int kPoliceFaction = 5;  // own side for police cars when no law faction is in the war
 constexpr int kSideCount = 6;
+// 0.5.6 police truce: one extra addon-owned side per faction slot for holdout fighters (kHoldoutBase + i). With the
+// six base sides that is 10 owned sides, inside Kerosene's KEROSENE_MAX_WORLD_SIDES of 16.
+constexpr int kHoldoutBase = kSideCount;
+constexpr int kOwnedSideCount = kSideCount + kMaxFactions;
 constexpr int kSpawnBatch = 3;  // peds per post_job, so no single job deploys a whole war
 constexpr float kPi = 3.14159265358979f;
 constexpr double kCorpseDespawnDelay = 8.0;  // dead fighters free their world-ped slot after this many seconds
@@ -97,6 +101,14 @@ int g_aaGangs = 1;         // 0.5.0: non-law factions put gunners on incoming ai
 // off switch otherwise. A radius of 0 follows the zone radius.
 int g_ambientRecruits = 12;  // 0..24
 int g_recruitRadius = 0;     // 50..300; 0 = zone radius
+
+// Police truce (0.5.6, off by default): in a gang-vs-gang war, enough ambient police in the zone make the gangs
+// pause while a share of each gang keeps fighting. Snapshotted at startWar, so changes take effect next war.
+int g_policeTruce = 0;      // off/on
+int g_policeNeededIdx = 1;  // 0..3 -> 2, 4, 6, 8 ambient police in the area
+int g_truceHoldoutIdx = 2;  // 0..3 -> 0, 10, 25, 40 % holdouts per gang
+const int kPoliceNeededChoices[4] = {2, 4, 6, 8};
+const int kTruceHoldoutChoices[4] = {0, 10, 25, 40};
 
 // Transport reinforcements (0.4.0, off by default): boats, paradrops, plane landings and trains replace the
 // occasional car wave. g_trMode: 0 Auto (terrain), 1 Cars only, 2 Mixed.
@@ -223,6 +235,7 @@ KeroMenu g_trMenu = 0;
 KeroItem g_startItem = 0;
 
 uint32_t g_sides[kSideCount] = {0, 0, 0, 0, 0};
+uint32_t g_holdoutSides[kMaxFactions] = {0, 0, 0, 0};  // 0.5.6 police truce: per-gang holdout sides
 bool g_sidesMade = false;
 
 struct Fighter {
@@ -249,6 +262,10 @@ struct Fighter {
     uint64_t model = 0;
     int recruitNo = 0;        // 0.5.3: per-war sequence number for log lines (stable across releases)
     bool aaRole = false;      // 0.5.0: assigned to a non-law anti-air crew
+    // 0.5.6 police truce: truceCop = adopted ambient law ped policing a truce (never despawned); holdout = gang
+    // fighter on its faction's holdout side while the truce runs.
+    bool truceCop = false;
+    bool holdout = false;
     // 0.5.5 finite ammo: finite = ped_ammo_set FINITE was applied; emptyAction=-1 not empty yet, else 0/1/2.
     bool ammoFinite = false;
     int ammoEmptyAction = -1;
@@ -273,6 +290,10 @@ int airCrewPending();
 int transportCrewPending();
 float nearestEnemyDistance(const Fighter& f, int* factionOut = nullptr);
 KeroHandle chooseTarget(const Fighter& f, bool withPlayer);  // defined with retargetAll
+bool isGangFaction(int i);  // defined with the recruit classifier; used by the truce matrix and side helper
+void releaseTruceCop(Fighter& f, const char* why, bool died);
+int releaseAllTrucePolice(const char* why, bool erase = true);
+void stopTruce(const char* why);
 std::vector<Fighter> g_pending;
 std::mutex g_pendingMutex;
 // Peds handed to an async cleanup job still hold their world-ped slot until that job despawns them, so budget them.
@@ -340,6 +361,23 @@ int g_ammoEmptyCount = 0, g_ammoResupplied = 0;
 bool g_ammoUnavailableLogged = false;
 bool g_ammoUntrackedLogged = false;  // one line per session if ped_ammo_set answers KEROSENE_UNSUPPORTED
 size_t g_ammoCursor = 0;
+// 0.5.6 police truce: per-war snapshot (the live menu settings are copied in startWar) and runtime state. Every
+// truce transition and API call (side_relation, ped_adopt, ped_set_side, ped_release) runs on the UI fiber in tickWar.
+constexpr double kTruceCooldown = 20.0;      // seconds after a truce ends before another may start
+constexpr double kTruceEndHysteresis = 3.0;  // seconds with no truce police and no ambient police before it ends
+bool g_warPoliceTruce = false;   // setting on and this war qualifies (gang-vs-gang, no law faction, adopt API present)
+int g_warTruceNeed = 4;          // snapshot: ambient police in the area needed to start
+int g_warTruceHoldoutPct = 25;   // snapshot: holdout share per gang, percent
+bool g_truceActive = false;
+double g_truceTimer = 0.0;           // 1 Hz truce pass timer
+double g_truceStartAt = 0.0;
+double g_truceCooldownUntil = 0.0;   // war time before which no new truce may start
+double g_truceNoPoliceSec = 0.0;     // continuous seconds with no living truce police and 0 ambient police
+int g_truceLastAmbient = 0;          // ambient law peds in the zone at the last scan
+int g_truceStarts = 0, g_trucePoliceKilled = 0, g_trucePoliceReleased = 0;
+double g_truceSeconds = 0.0;         // total active truce time this war
+bool g_truceRelFailLogged = false;   // non-OK side_relation result logged once per war
+double g_truceWarnAt = -1e9;         // rate limit for repetitive truce warnings
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
@@ -407,6 +445,7 @@ struct FactionPursuit {
 PursuitMemo g_pursueMemo[kPursuitMemo];
 PursuitEpisode g_pursueEpisode[kPursuitMemo];
 FactionPursuit g_pursuit[kSideCount];
+FactionPursuit g_holdoutPursuit[kMaxFactions];  // 0.5.6 police truce: squad state for each gang's holdout group
 double g_pursueTimer = 0.0;
 int g_pursuitCursor = 0;
 int g_pursuitOrders = 0;   // go_to + fight orders issued this war
@@ -443,6 +482,7 @@ struct CarRun {
     KeroHandle crew[kCarCrewCap]{};
     int crewCount = 0;
     bool crewConverted = false;
+    bool crewHoldout[kCarCrewCap] = {};  // 0.5.6 police truce: holdout roll per crew, decided when the crew gets its side
     int state = CAR_SETTLE;
     double stateTimer = 0.0, watchTimer = 0.0, stallTimer = 0.0, wanderTimer = 0.0, driveTime = 0.0;
     double stageTimer = 0.0;  // throttles staging-point requests
@@ -642,6 +682,7 @@ struct AircraftRun {
     KeroHandle veh{};
     KeroHandle crew[kAirCrewCap]{};
     int crewCount = 0;
+    bool crewHoldout[kAirCrewCap] = {};  // 0.5.6 police truce: holdout roll per crew, decided when the crew gets its side
     int state = AIR_FLY;
     double stateTimer = 0.0, taskTimer = 0.0, watchTimer = 0.0, lowTimer = 0.0;
     float altitude = 0.f, dist = 0.f, spawnDist = 0.f;
@@ -1514,11 +1555,20 @@ int aliveGroups() {
     return n;
 }
 bool sameCamp(int a, int b) { return g_formation == 1 && a < kMaxFactions && b < kMaxFactions && g_plans[a].camp == g_plans[b].camp; }
-bool areEnemies(int a, int b) {
-    if (a == b) return false;
-    if (a == kAnimalFaction || b == kAnimalFaction) return true;
+// Fighter-aware enemy test (0.5.6 police truce). holdout is only set on gang fighters during an active truce.
+bool areEnemiesEx(int a, bool holdA, int b, bool holdB) {
+    if (a == b) return false;  // same faction: a gang's main body and holdout never fight each other
+    if (a == kAnimalFaction || b == kAnimalFaction) return true;   // animals stay hostile to everyone
+    if (a == kPoliceFaction || b == kPoliceFaction) return true;   // the police side fights every gang side
+    if (g_truceActive && g_warPoliceTruce) {
+        // Truce: gang mains are enemies only of the police faction and animals (handled above); holdout fighters are
+        // enemies of other gangs' holdouts, the police and animals.
+        if (holdA && holdB) return true;   // a != b here: two different gangs' holdouts keep fighting each other
+        return false;                      // holdout vs main and main vs main are neutral while the truce runs
+    }
     return !sameCamp(a, b);
 }
+bool areEnemies(int a, int b) { return areEnemiesEx(a, false, b, false); }
 
 // ---- factions -----------------------------------------------------------------------------------
 // Female-only / Male-only per-faction model selection (unreleased lane: pw-female). Sex is read off the model
@@ -1693,6 +1743,17 @@ int randomAccuracy() {
 }
 
 // ---- sides --------------------------------------------------------------------------------------
+// 0.5.6 police truce: owned sides are addressed by a flat index. 0..kSideCount-1 are the six base sides
+// (g_sides); kHoldoutBase+i is the holdout side of gang slot i (g_holdoutSides).
+uint32_t ownedSide(int idx) {
+    if (idx < 0) return 0;
+    if (idx < kSideCount) return g_sides[idx];
+    if (idx < kOwnedSideCount) return g_holdoutSides[idx - kHoldoutBase];
+    return 0;
+}
+bool isHoldoutSideIndex(int idx) { return idx >= kHoldoutBase && idx < kOwnedSideCount; }
+int holdoutGangOf(int idx) { return idx - kHoldoutBase; }
+
 void makeSides() {
     if (g_sidesMade || !g_world) return;
     bool all = true;
@@ -1705,55 +1766,131 @@ void makeSides() {
             logLine(KEROSENE_LOG_WARNING, "could not create a relationship side.");
         }
     }
+    // Police truce holdout sides (kHoldoutBase + i): only used during an active truce with holdouts above 0%.
+    for (int i = 0; i < kMaxFactions; ++i) {
+        char name[32];
+        std::snprintf(name, sizeof name, "pedwar_holdout_%d", i);
+        g_holdoutSides[i] = g_api->side_create(g_api->context, name);
+        if (!g_holdoutSides[i]) {
+            all = false;
+            logLine(KEROSENE_LOG_WARNING, "could not create a relationship side.");
+        }
+    }
     g_sidesMade = all;
 }
 
-void applyRelations() {
-    for (int i = 0; i < kSideCount; ++i) {
-        if (!g_sides[i]) continue;
-        for (int j = i + 1; j < kSideCount; ++j) {
-            if (!g_sides[j]) continue;
-            int level = KEROSENE_REL_HATE;
-            if (i == kPoliceFaction || j == kPoliceFaction) {
-                level = KEROSENE_REL_HATE;  // police cars (no law faction in the war) fight everyone
-            } else if (i != kAnimalFaction && j != kAnimalFaction && g_formation == 1) {
-                const int ci = (i < g_planCount) ? g_plans[i].camp : 0;
-                const int cj = (j < g_planCount) ? g_plans[j].camp : 0;
-                if (ci == cj) level = KEROSENE_REL_NEUTRAL;
-            }
-            g_api->side_relation(g_api->context, g_sides[i], g_sides[j], level);
+// Relation level for one unordered pair of owned-side indices under the current state (normal or truce).
+// Kerosene's side_relation maps to a one-way native SET_RELATIONSHIP_BETWEEN_GROUPS, so applyRelations sets both
+// directions for every pair.
+int relationLevelFor(int a, int b) {
+    const bool aHold = isHoldoutSideIndex(a), bHold = isHoldoutSideIndex(b);
+    const int aSlot = aHold ? holdoutGangOf(a) : a;
+    const int bSlot = bHold ? holdoutGangOf(b) : b;
+    if (a == kPoliceFaction || b == kPoliceFaction) return KEROSENE_REL_HATE;  // the police side fights everyone
+    if (a == kAnimalFaction || b == kAnimalFaction) return KEROSENE_REL_HATE;  // animals stay hostile to everyone
+    if (g_truceActive && g_warPoliceTruce) {
+        // Truce matrix: gang main sides are NEUTRAL with each other; holdout sides are HATE to other gangs' holdout
+        // sides and NEUTRAL to every main side; police and animals are HATE to all (handled above).
+        if (aHold && bHold) return (aSlot == bSlot) ? KEROSENE_REL_NEUTRAL : KEROSENE_REL_HATE;
+        if (aHold || bHold) {
+            const int holdGang = aHold ? aSlot : bSlot;
+            const int otherSlot = aHold ? bSlot : aSlot;
+            if (isGangFaction(holdGang) && isGangFaction(otherSlot)) return KEROSENE_REL_NEUTRAL;
+            return KEROSENE_REL_HATE;
         }
+        if (isGangFaction(aSlot) && isGangFaction(bSlot)) return KEROSENE_REL_NEUTRAL;
+        return KEROSENE_REL_HATE;
     }
+    // Normal matrix: HATE everywhere except same-camp faction pairs in formation 1 (Gangs vs Police). The holdout
+    // sides are unused outside a truce, so they simply read HATE in this state.
+    if (!aHold && !bHold && a < kMaxFactions && b < kMaxFactions && g_formation == 1) {
+        const int ca = (a < g_planCount) ? g_plans[a].camp : 0;
+        const int cb = (b < g_planCount) ? g_plans[b].camp : 0;
+        if (ca == cb) return KEROSENE_REL_NEUTRAL;
+    }
+    return KEROSENE_REL_HATE;
 }
 
-// Role -> relation between each faction side and the player's own group. Only available when the World API has
-// player_side_relation; otherwise the target-selection logic is the substitute.
+// Recomputes the whole owned-side relation matrix for the current state (normal or truce). Called at startWar,
+// truce start, truce end and war stop. Non-OK results are logged once per war.
+void applyRelations() {
+    if (!g_api || !g_world) return;
+    int failures = 0;
+    for (int i = 0; i < kOwnedSideCount; ++i) {
+        const uint32_t si = ownedSide(i);
+        if (!si) continue;
+        for (int j = i + 1; j < kOwnedSideCount; ++j) {
+            const uint32_t sj = ownedSide(j);
+            if (!sj) continue;
+            const int level = relationLevelFor(i, j);
+            const int32_t rc1 = g_api->side_relation(g_api->context, si, sj, level);
+            const int32_t rc2 = g_api->side_relation(g_api->context, sj, si, level);
+            if (rc1 != KEROSENE_OK || rc2 != KEROSENE_OK) {
+                ++failures;
+                if (!g_truceRelFailLogged) {
+                    g_truceRelFailLogged = true;
+                    logf(KEROSENE_LOG_WARNING,
+                         "side_relation(%d, %d, level %d) failed (%d, %d); further relation failures are not logged this war",
+                         i, j, level, int(rc1), int(rc2));
+                }
+            }
+        }
+    }
+    (void)failures;
+}
+
+// Role -> relation between each owned side and the player's own group. Only available when the World API has
+// player_side_relation; otherwise the target-selection logic is the substitute. A holdout side follows the
+// player relation of its own gang slot.
 void applyPlayerRelations() {
     if (!hasPlayerRelation()) return;
-    for (int i = 0; i < kSideCount; ++i) {
-        g_playerRelationCode[i] = KEROSENE_NOT_ACTIVE;  // no side to apply
-        if (!g_sides[i]) continue;
+    for (int i = 0; i < kOwnedSideCount; ++i) {
+        const uint32_t side = ownedSide(i);
+        if (i < kSideCount) g_playerRelationCode[i] = KEROSENE_NOT_ACTIVE;  // no side to apply
+        if (!side) continue;
+        const int slot = isHoldoutSideIndex(i) ? holdoutGangOf(i) : i;
         int level = KEROSENE_REL_NEUTRAL;
         if (g_role == 0) {
             level = KEROSENE_REL_RESPECT;  // Watching: the whole war leaves the player alone
         } else if (g_role == 2) {
             level = KEROSENE_REL_HATE;     // Target: everyone hunts the player
         } else {
-            level = (i == 0) ? KEROSENE_REL_RESPECT : KEROSENE_REL_HATE;  // Join faction A
+            level = (slot == 0) ? KEROSENE_REL_RESPECT : KEROSENE_REL_HATE;  // Join faction A
         }
-        g_playerRelationCode[i] = g_api->player_side_relation(g_api->context, g_sides[i], level);
+        const int32_t rc = g_api->player_side_relation(g_api->context, side, level);
+        if (i < kSideCount) g_playerRelationCode[i] = rc;
     }
 }
 
 int resetPlayerRelations() {
     if (!hasPlayerRelation()) return 0;
     int n = 0;
-    for (int i = 0; i < kSideCount; ++i)
-        if (g_sides[i]) {
-            g_api->player_side_relation(g_api->context, g_sides[i], KEROSENE_REL_NEUTRAL);
+    for (int i = 0; i < kOwnedSideCount; ++i) {
+        const uint32_t side = ownedSide(i);
+        if (side) {
+            g_api->player_side_relation(g_api->context, side, KEROSENE_REL_NEUTRAL);
             ++n;
         }
+    }
     return n;
+}
+
+// True when a roll of the truce holdout percentage picks the holdout side. 0% never rolls holdout.
+bool truceRollHoldout() {
+    if (!g_truceActive || !g_warPoliceTruce) return false;
+    const int pct = clampInt(g_warTruceHoldoutPct, 0, 100);
+    if (pct <= 0) return false;
+    return int(rnd() % 100u) < pct;
+}
+
+// The side a fighter belongs on right now. EVERY ped_set_side site in the addon goes through this helper (directly
+// or via configureFighter), so a holdout fighter lands on its gang's holdout side while the truce runs and on its
+// normal faction side otherwise.
+uint32_t fighterSideFor(int faction, bool holdout) {
+    if (holdout && g_truceActive && g_warPoliceTruce && faction >= 0 && faction < kMaxFactions && g_holdoutSides[faction])
+        return g_holdoutSides[faction];
+    if (faction >= 0 && faction < kSideCount) return g_sides[faction];
+    return 0;
 }
 
 // ---- spawning (worker jobs) ---------------------------------------------------------------------
@@ -2142,7 +2279,8 @@ void catchUpPass() {
     const float limit = r * kCatchUpFactor;
     const float engage = float(g_engageRange);
     for (Fighter& f : g_fighters) {
-        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing) continue;
+        // 0.5.6: truce police are adopted ambient peds and are never despawned or reclaimed.
+        if (!f.alive || f.despawned || f.inVehicle || f.animal || f.aaRole || f.pursuing || f.truceCop) continue;
         if (dist3(f.pos, g_zoneCentre) <= limit) continue;
         if (nearestEnemyDistance(f) <= engage) continue;  // engaged: it is where the fight is
         const KeroVec3 home =
@@ -2167,9 +2305,11 @@ void relocatePass() {
             continue;
         }
         const float d = dist3(f.pos, g_zoneCentre);
-        // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals and
-        // AA gunners are left alone until they unload. At most kReclaimPerPass per pass (0.5.3).
-        if (d > r * kReclaimFactor && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole) {
+        // Only reclaim fighters that are actually on foot: crew still in a car/transport/aircraft, animals,
+        // AA gunners and truce police (adopted: never despawned) are left alone until they unload. At most
+        // kReclaimPerPass per pass (0.5.3).
+        if (d > r * kReclaimFactor && reclaimed < kReclaimPerPass && !f.inVehicle && !f.animal && !f.aaRole &&
+            !f.truceCop) {
             if (f.recruit) {
                 releaseRecruit(f, "left the zone");
             } else {
@@ -2296,8 +2436,10 @@ void removeBlip(Fighter& f) {
 // ---- war lifecycle ------------------------------------------------------------------------------
 void configureFighter(Fighter& f) {
     if (f.configured || !g_api) return;
-    if (f.faction >= 0 && f.faction < kSideCount && g_sides[f.faction])
-        g_api->ped_set_side(g_api->context, f.h, g_sides[f.faction]);
+    // 0.5.6: every spawned/recruited/gunner/crew Fighter gets its side through fighterSideFor, so holdout fighters
+    // land on their gang's holdout side while a truce runs.
+    const uint32_t side = fighterSideFor(f.faction, f.holdout);
+    if (side) g_api->ped_set_side(g_api->context, f.h, side);
     if (!f.animal) g_api->ped_combat_style(g_api->context, f.h, combatPreset());
     if (!f.animal && hasPedAccuracy() && f.accuracy >= 0) {
         if (g_api->ped_accuracy(g_api->context, f.h, clampInt(f.accuracy, 0, 100)) == KEROSENE_OK)
@@ -2322,6 +2464,8 @@ void drainPending() {
     }
     g_spawnedTotal += int(arrived.size());
     for (Fighter& f : arrived) {
+        // 0.5.6 police truce: a gang spawn arriving during a truce rolls the holdout chance before its side is set.
+        if (g_truceActive && g_warPoliceTruce && !f.holdout && isGangFaction(f.faction)) f.holdout = truceRollHoldout();
         configureFighter(f);
         if (g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: armed with a finite budget
         g_fighters.push_back(f);
@@ -2648,6 +2792,7 @@ void convertCarCrew(CarRun& c) {
         f.h = c.crew[i];
         f.faction = c.faction;
         f.type = carCrewType(c.faction);
+        f.holdout = c.crewHoldout[i];
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -2746,7 +2891,11 @@ void drainCars() {
         // step out and become ordinary fighters.
         for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i) {
             if (!handleValid(c.crew[i])) continue;
-            if (g_sides[c.faction]) g_api->ped_set_side(g_api->context, c.crew[i], g_sides[c.faction]);
+            // 0.5.6 police truce: a gang crew joining during a truce rolls the holdout chance once here; the side
+            // helper puts it on the holdout side, and convertCarCrew hands the flag to its Fighter entry.
+            c.crewHoldout[i] = g_truceActive && isGangFaction(c.faction) && truceRollHoldout();
+            const uint32_t side = fighterSideFor(c.faction, c.crewHoldout[i]);
+            if (side) g_api->ped_set_side(g_api->context, c.crew[i], side);
             g_api->ped_combat_style(g_api->context, c.crew[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, c.crew[i], randomAccuracy());
             armOrQueue(c.crew[i], carCrewType(c.faction));
@@ -3089,12 +3238,12 @@ int airCrewPending() {
 }
 
 // ---- aircraft (0.3.0) ---------------------------------------------------------------------------
-KeroHandle nearestEnemyPed(int faction, const KeroVec3& from, KeroVec3* atOut = nullptr) {
+KeroHandle nearestEnemyPed(int faction, bool holdout, const KeroVec3& from, KeroVec3* atOut = nullptr) {
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestD = 1e9f;
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned) continue;
-        if (!areEnemies(faction, o.faction)) continue;
+        if (!areEnemiesEx(faction, holdout, o.faction, o.holdout)) continue;
         const float d = dist3(from, o.pos);
         if (d < bestD) {
             bestD = d;
@@ -3110,7 +3259,8 @@ bool enemyCentroid(int faction, KeroVec3& out) {
     int n = 0;
     for (const Fighter& f : g_fighters) {
         if (!f.alive || f.despawned) continue;
-        if (!areEnemies(faction, f.faction)) continue;
+        // Aircraft of a faction treat it as the main body: during a truce it only circles over police or animals.
+        if (!areEnemiesEx(faction, false, f.faction, f.holdout)) continue;
         c.x += f.pos.x;
         c.y += f.pos.y;
         c.z += f.pos.z;
@@ -3198,6 +3348,7 @@ void rappelAircraftPassengers(AircraftRun& a) {
         f.h = a.crew[i];
         f.faction = a.faction;
         f.type = a.type;
+        f.holdout = a.crewHoldout[i];
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -3288,7 +3439,10 @@ void drainAircraft() {
         std::snprintf(a.model, sizeof a.model, "%s", r.model);
         for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i) {
             if (!handleValid(a.crew[i])) continue;
-            if (g_sides[a.faction]) g_api->ped_set_side(g_api->context, a.crew[i], g_sides[a.faction]);
+            // 0.5.6 police truce: gang aircrew joining during a truce roll the holdout chance once here.
+            a.crewHoldout[i] = g_truceActive && isGangFaction(a.faction) && truceRollHoldout();
+            const uint32_t side = fighterSideFor(a.faction, a.crewHoldout[i]);
+            if (side) g_api->ped_set_side(g_api->context, a.crew[i], side);
             g_api->ped_combat_style(g_api->context, a.crew[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, a.crew[i], randomAccuracy());
             armOrQueue(a.crew[i], a.type);
@@ -3386,7 +3540,7 @@ void updateAircraft(double dt) {
             if (a.taskTimer >= kAirTaskSeconds) airIssueCircle(a);
             for (int c = 1; c < a.crewCount && c < kAirCrewCap; ++c) {
                 if (!handleValid(a.crew[c])) continue;
-                const KeroHandle target = nearestEnemyPed(a.faction, a.pos);
+                const KeroHandle target = nearestEnemyPed(a.faction, a.crewHoldout[c], a.pos);
                 if (handleValid(target)) g_api->ped_fight(g_api->context, a.crew[c], target);
             }
         }
@@ -3421,6 +3575,7 @@ struct TransportRun {
     double timer = 0.0, watchTimer = 0.0, stallTimer = 0.0, jumpTimer = 0.0, logTimer = 0.0;
     int jumped = 0;
     unsigned char crewState[kTrCrewCap] = {};  // 0 in vehicle, 1 jumping, 4 on the ground, 2 converted, 3 dead
+    bool crewHoldout[kTrCrewCap] = {};  // 0.5.6 police truce: holdout roll per crew, decided when the crew gets its side
     int jumpsOk = 0;   // 0.5.3: crew that left the plane under a chute (logged once at the end of TP_JUMP)
     int jumpTries = 0;
     KeroVec3 target{};
@@ -3830,6 +3985,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         f.h = t.crew[i];
         f.faction = t.faction;
         f.type = t.theme;
+        f.holdout = t.crewHoldout[i];
         f.alive = true;
         f.configured = false;
         f.accuracy = randomAccuracy();
@@ -3843,7 +3999,7 @@ void transportCrewToFighters(TransportRun& t, const KeroVec3& where) {
         ++added;
         ++g_spawnedTotal;
         g_api->ped_go_to(g_api->context, f.h, where, 1.5f);
-        const KeroHandle enemy = nearestEnemyPed(t.faction, info.pos);
+        const KeroHandle enemy = nearestEnemyPed(t.faction, f.holdout, info.pos);
         if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
     }
     t.crewConverted = true;
@@ -3927,7 +4083,10 @@ void drainTransports() {
         std::snprintf(t.model, sizeof t.model, "%s", r.model);
         for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i) {
             if (!handleValid(t.crew[i])) continue;
-            if (g_sides[t.faction]) g_api->ped_set_side(g_api->context, t.crew[i], g_sides[t.faction]);
+            // 0.5.6 police truce: gang transport crew joining during a truce roll the holdout chance once here.
+            t.crewHoldout[i] = g_truceActive && isGangFaction(t.faction) && truceRollHoldout();
+            const uint32_t side = fighterSideFor(t.faction, t.crewHoldout[i]);
+            if (side) g_api->ped_set_side(g_api->context, t.crew[i], side);
             g_api->ped_combat_style(g_api->context, t.crew[i], combatPreset());
             if (hasPedAccuracy()) g_api->ped_accuracy(g_api->context, t.crew[i], randomAccuracy());
             armOrQueue(t.crew[i], r.theme);
@@ -4496,7 +4655,7 @@ void updateAntiAir() {
         // recruit that used to hold a slot (recruits are never gunners; 0.5.2).
         for (int k = 0; k < crew.gunnerCount && k < 3;) {
             Fighter* f = fighterForHandle(crew.gunners[k]);
-            if (!f || !f->alive || f->despawned || f->recruit) {
+            if (!f || !f->alive || f->despawned || f->recruit || f->truceCop || f->holdout) {
                 if (f) f->aaRole = false;
                 crew.gunners[k] = crew.gunners[crew.gunnerCount - 1];
                 crew.gunners[--crew.gunnerCount] = KeroHandle{};
@@ -4560,7 +4719,9 @@ void updateAntiAir() {
             for (size_t i = 0; i < g_fighters.size(); ++i) {
                 const Fighter& f = g_fighters[i];
                 // Never pick a recruit: it may be released at any time, so it must not hold a crew slot.
-                if (!f.alive || f.despawned || f.recruit || f.faction != faction || f.inVehicle || f.animal) continue;
+                if (!f.alive || f.despawned || f.recruit || f.truceCop || f.holdout || f.faction != faction ||
+                    f.inVehicle || f.animal)
+                    continue;
                 const float d = dist3(f.pos, air->pos);
                 for (int slot = 0; slot < wanted; ++slot)
                     if (d < best[slot]) {
@@ -4657,6 +4818,33 @@ void startWar() {
     g_warSerial++;
     g_rndState = unsigned(std::time(nullptr)) ^ unsigned(g_warSerial * 2654435761u);
     buildPlans();
+    // 0.5.6 police truce: snapshot the live settings for this war. Only gang-vs-gang wars qualify: no FT_LAW plan
+    // (formation 1 Gangs vs Police has one and never qualifies), at least two FT_GANG/FT_LOCAL factions, and the
+    // adopt/release API present.
+    g_warTruceNeed = kPoliceNeededChoices[clampInt(g_policeNeededIdx, 0, 3)];
+    g_warTruceHoldoutPct = kTruceHoldoutChoices[clampInt(g_truceHoldoutIdx, 0, 3)];
+    g_warPoliceTruce = false;
+    if (g_policeTruce) {
+        bool hasLaw = false;
+        int gangPlans = 0;
+        for (int i = 0; i < g_planCount; ++i) {
+            if (g_plans[i].type == FT_LAW) hasLaw = true;
+            if (g_plans[i].type == FT_GANG || g_plans[i].type == FT_LOCAL) ++gangPlans;
+        }
+        bool holdoutSidesOk = true;
+        for (int i = 0; i < kMaxFactions; ++i)
+            if (!g_holdoutSides[i]) holdoutSidesOk = false;
+        if (hasLaw)
+            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (a law faction is in the war)");
+        else if (gangPlans < 2)
+            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (fewer than two gang factions)");
+        else if (!hasAdopt())
+            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (ped_adopt/ped_release not available)");
+        else if (!holdoutSidesOk)
+            logLine(KEROSENE_LOG_INFO, "police truce: skipped this war (holdout sides not available)");
+        else
+            g_warPoliceTruce = true;
+    }
 
     const int perBase = 4 + g_intensity * 4;  // 4, 8, 12
     const int animalBase = g_includeAnimals ? 4 : 0;
@@ -4757,6 +4945,19 @@ void startWar() {
     else if (g_warFiniteAmmo)
         logf(KEROSENE_LOG_INFO, "ammo: finite, budget %d rounds per fighter, when empty: %s",
              ammoBudget(), g_warAmmoEmpty == 0 ? "melee" : g_warAmmoEmpty == 1 ? "retreat" : "resupply");
+    // 0.5.6 police truce: fresh runtime state per war; only the snapshot above feeds it.
+    g_truceActive = false;
+    g_truceTimer = 0.0;
+    g_truceStartAt = 0.0;
+    g_truceCooldownUntil = 0.0;
+    g_truceNoPoliceSec = 0.0;
+    g_truceLastAmbient = 0;
+    g_truceStarts = 0;
+    g_trucePoliceKilled = 0;
+    g_trucePoliceReleased = 0;
+    g_truceSeconds = 0.0;
+    g_truceRelFailLogged = false;
+    g_truceWarnAt = -1e9;
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
@@ -4764,6 +4965,7 @@ void startWar() {
     g_trPlacesScanAt = -1e9;
     // Pursuit history is per war: fresh cooldowns/episodes, no carry-over from the last fight.
     for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
+    for (int i = 0; i < kMaxFactions; ++i) g_holdoutPursuit[i] = FactionPursuit{};
     for (int i = 0; i < kPursuitMemo; ++i) {
         g_pursueMemo[i] = PursuitMemo{};
         g_pursueEpisode[i] = PursuitEpisode{};
@@ -4864,6 +5066,10 @@ void startWar() {
          g_effectiveCap);
     logf(KEROSENE_LOG_INFO, "pursue %s (%s, engage %d m)", g_pursue ? "on" : "off", pursuitModeName(),
          g_engageRange);
+    if (g_warPoliceTruce)
+        logf(KEROSENE_LOG_INFO, "police truce on (need %d, holdouts %d%%)", g_warTruceNeed, g_warTruceHoldoutPct);
+    else
+        logLine(KEROSENE_LOG_INFO, "police truce off");
     logf(KEROSENE_LOG_INFO, "car waves %s (%d s, %d per wave, crew %d, max %d alive, police %s)%s",
          g_carWaves ? "on" : "off", g_carInterval, g_carsPerWave, g_crewPerCar, g_maxCarsAlive,
          g_policeCars ? "on" : "off", hasCars() ? "" : "; vehicle World API missing, disabled");
@@ -4974,6 +5180,7 @@ void stopWar(const char* reason) {
     const int ammoEmpty = g_ammoEmptyCount, ammoResupplied = g_ammoResupplied;
     const int weaponOk = g_weaponOk.load(), weaponFailed = g_weaponFailed.load();
     const int aaGunners = g_aaGunners, aaDowned = g_aaDowned;
+    const bool truceEligible = g_warPoliceTruce;  // per-war snapshot for the summary line
 
     g_warActive = false;
     g_cancelSpawn = true;
@@ -4984,10 +5191,16 @@ void stopWar(const char* reason) {
     // 0.5.5: finite-ammo restores are worker-only (ped_ammo_set): spawned fighters are restored in cleanupJob
     // (posted by cleanupNow below), adopted recruits in ammoReleaseJob (posted by releaseRecruit just below).
     releaseAllRecruits("war stopped");  // adopted peds go back to the game, never despawned
+    // 0.5.6 police truce: release adopted truce police (never despawned), drop holdout flags and put the normal
+    // relation matrix back so the next war starts clean.
+    stopTruce("war stopped");
     // 0.5.3: snapshot the recruit counters after the release above, so recruits released because the war stopped
     // are counted in the summary (W4 said "released 0" while "recruit released (war stopped)" was logged).
     const int recruitsAdopted = g_recruitsAdopted, recruitsReleased = g_recruitsReleased;
     const int recruitsDied = g_recruitsDied;
+    const int truceStarts = g_truceStarts, trucePoliceKilled = g_trucePoliceKilled,
+              trucePoliceReleased = g_trucePoliceReleased;
+    const double truceSeconds = g_truceSeconds;
     invalidateTransportPlaces();         // discard an in-flight places scan from this war
 
     int blips = 0;
@@ -5088,6 +5301,9 @@ void stopWar(const char* reason) {
              g_weaponBlacklisted);
     logf(KEROSENE_LOG_INFO, "recruits adopted %d, released %d, died %d", recruitsAdopted, recruitsReleased,
          recruitsDied);
+    if (truceEligible)
+        logf(KEROSENE_LOG_INFO, "police truce: starts %d, active %.0f s, truce police killed %d, released %d",
+             truceStarts, truceSeconds, trucePoliceKilled, trucePoliceReleased);
     logf(KEROSENE_LOG_INFO, "aa gunners %d, aircraft downed %d", aaGunners, aaDowned);
     logf(KEROSENE_LOG_INFO, "pursuit orders %d, fights started %d", g_pursuitOrders, g_pursuitFights);
     if (reason) note(reason);
@@ -5131,8 +5347,9 @@ KeroHandle chooseTarget(const Fighter& f, bool withPlayer) {
     KeroHandle best = KEROSENE_HANDLE_NONE;
     float bestDist = 1e9f;
     for (const Fighter& other : g_fighters) {
-        if (!other.alive || other.faction == f.faction) continue;
-        if (!areEnemies(f.faction, other.faction)) continue;
+        if (!other.alive || other.despawned) continue;
+        // 0.5.6 police truce: a truce police ped is a valid target for every gang side; holdout-aware.
+        if (!areEnemiesEx(f.faction, f.holdout, other.faction, other.holdout)) continue;
         const float d = dist3(f.pos, other.pos);
         if (d < bestDist) {
             bestDist = d;
@@ -5220,7 +5437,10 @@ void pollFighters() {
             // handle is already gone/untracked: do not hand it to despawnCorpses(), which could despawn a reused
             // handle. Release recruits through their normal path, then free our bookkeeping slot now.
             if (f.alive) {
-                if (f.recruit && !f.despawned) {
+                if (f.truceCop) {
+                    // Adopted truce police: hand the (gone) handle back to Kerosene's release path, never despawn.
+                    releaseTruceCop(f, "lost", true);
+                } else if (f.recruit && !f.despawned) {
                     // Keep the handle: releaseRecruit calls ped_release, which drops the adopted ped from
                     // Kerosene's adopted list (skipping it leaked adopted slots too). A gone adopted ped is not
                     // despawned; releaseRecruit skips ped_release when the handle no longer exists.
@@ -5246,7 +5466,10 @@ void pollFighters() {
             f.alive = false;
             f.hp = 0.f;
             f.deadSince = g_elapsed;
-            if (f.recruit) {
+            if (f.truceCop) {
+                // Adopted truce police are never despawned: hand them back to the game on death too.
+                releaseTruceCop(f, "died", true);
+            } else if (f.recruit) {
                 // Adopted peds are never despawned: hand them back on death too. A death counts as died only,
                 // not also as a release (0.5.2).
                 releaseRecruit(f, "died", true);
@@ -5276,58 +5499,104 @@ bool factionCentroid(int faction, KeroVec3& out) {
     return true;
 }
 
-// Send half of a faction 60% of the way toward the nearest enemy faction's centroid, then fight the nearest enemy.
+// 0.5.6 police truce: centroid of one tactical group, a faction's main body (holdout=false) or its holdout
+// fighters (holdout=true). Outside a truce every fighter has holdout=false, so (faction, false) == factionCentroid.
+bool groupCentroid(int faction, bool holdout, KeroVec3& out) {
+    KeroVec3 c{};
+    int n = 0;
+    for (const Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.faction != faction || f.holdout != holdout) continue;
+        c.x += f.pos.x;
+        c.y += f.pos.y;
+        c.z += f.pos.z;
+        ++n;
+    }
+    if (n == 0) return false;
+    out.x = c.x / float(n);
+    out.y = c.y / float(n);
+    out.z = c.z / float(n);
+    return true;
+}
+
+// Faction list used by the push and pursuit passes: the war's plans, optional animals and the standalone police
+// pseudo-faction (recruited law peds / truce police; 0.5.3).
+int tacticalFactions(int* out, int cap) {
+    int n = 0;
+    for (int i = 0; i < g_planCount && n < cap; ++i) out[n++] = i;
+    if (g_animalCount > 0 && n < cap) out[n++] = kAnimalFaction;
+    if (factionAlive(kPoliceFaction) > 0 && n < cap) out[n++] = kPoliceFaction;
+    return n;
+}
+
+// Send half of a faction 60% of the way toward the nearest enemy group's centroid, then fight the nearest enemy.
+// 0.5.6 police truce: a gang's main body and its holdout group are pushed separately, each toward its own enemies.
 float nearestEnemyDistance(const Fighter& f, int* factionOut);
 void pushFaction(int faction) {
-    KeroVec3 own{};
-    if (!factionCentroid(faction, own)) return;
-    KeroVec3 target{};
-    bool have = false;
-    float bestDist = 1e9f;
-    for (int other = 0; other < kSideCount; ++other) {
-        if (other == faction || !areEnemies(faction, other)) continue;
-        KeroVec3 c{};
-        if (!factionCentroid(other, c)) continue;
-        const float d = dist3(own, c);
-        if (d < bestDist) {
-            bestDist = d;
-            target = c;
-            have = true;
-        }
-    }
-    if (!have) {
-        if (faction < g_planCount) target = g_anchor[faction];
-        else return;
-    }
-    // 0.5.1: blend the push target toward the faction anchor so pushes do not drag factions across the whole zone,
-    // and skip entirely when the faction is already engaged near its anchor.
-    if (faction >= 0 && faction < kMaxFactions) {
-        const KeroVec3& home = g_anchor[faction];
-        if (dist3(own, home) <= float(g_engageRange)) {
-            for (size_t i = 0; i < g_fighters.size(); ++i) {
-                const Fighter& f = g_fighters[i];
-                if (f.faction != faction || !f.alive || f.despawned) continue;
-                if (nearestEnemyDistance(f) <= float(g_engageRange)) return;  // already fighting at the anchor
+    int list[kMaxFactions + 2];
+    const int listCount = tacticalFactions(list, kMaxFactions + 2);
+    const bool truceGroups = g_truceActive && g_warPoliceTruce && isGangFaction(faction);
+    for (int gi = 0; gi < (truceGroups ? 2 : 1); ++gi) {
+        const bool holdout = gi == 1;
+        KeroVec3 own{};
+        if (!groupCentroid(faction, holdout, own)) continue;
+        KeroVec3 target{};
+        bool have = false;
+        float bestDist = 1e9f;
+        for (int li = 0; li < listCount; ++li) {
+            const int other = list[li];
+            for (int ti = 0; ti < 2; ++ti) {
+                const bool otherHoldout = ti == 1;
+                if (otherHoldout && !isGangFaction(other)) continue;
+                if (other == faction && otherHoldout == holdout) continue;
+                if (!areEnemiesEx(faction, holdout, other, otherHoldout)) continue;
+                KeroVec3 c{};
+                if (!groupCentroid(other, otherHoldout, c)) continue;
+                const float d = dist3(own, c);
+                if (d < bestDist) {
+                    bestDist = d;
+                    target = c;
+                    have = true;
+                }
             }
         }
-        target.x = target.x * 0.6f + home.x * 0.4f;
-        target.y = target.y * 0.6f + home.y * 0.4f;
-        target.z = target.z * 0.6f + home.z * 0.4f;
-    }
-    std::vector<size_t> members;
-    for (size_t i = 0; i < g_fighters.size(); ++i)
-        if (g_fighters[i].faction == faction && g_fighters[i].alive && !g_fighters[i].despawned) members.push_back(i);
-    for (size_t k = 0; k < members.size(); k += 2) {
-        Fighter& f = g_fighters[members[k]];
-        if (f.pursuing) continue;  // pursuit already moved it; the stalemate push skips it
-        if (ammoWalkingBack(f)) continue;  // 0.5.5: an empty fighter walks to its anchor, not to the push
-        KeroVec3 point{};
-        point.x = f.pos.x + (target.x - f.pos.x) * 0.6f;
-        point.y = f.pos.y + (target.y - f.pos.y) * 0.6f;
-        point.z = f.pos.z + (target.z - f.pos.z) * 0.6f;
-        g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
-        const KeroHandle enemy = chooseTarget(f, false);
-        if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+        if (!have) {
+            if (faction < g_planCount) target = g_anchor[faction];
+            else continue;
+        }
+        // 0.5.1: blend the push target toward the faction anchor so pushes do not drag factions across the whole
+        // zone, and skip entirely when the group is already engaged near its anchor.
+        if (faction >= 0 && faction < kMaxFactions) {
+            const KeroVec3& home = g_anchor[faction];
+            if (dist3(own, home) <= float(g_engageRange)) {
+                bool engaged = false;
+                for (size_t i = 0; i < g_fighters.size() && !engaged; ++i) {
+                    const Fighter& f = g_fighters[i];
+                    if (f.faction != faction || f.holdout != holdout || !f.alive || f.despawned) continue;
+                    if (nearestEnemyDistance(f) <= float(g_engageRange)) engaged = true;
+                }
+                if (engaged) continue;  // already fighting at the anchor
+            }
+            target.x = target.x * 0.6f + home.x * 0.4f;
+            target.y = target.y * 0.6f + home.y * 0.4f;
+            target.z = target.z * 0.6f + home.z * 0.4f;
+        }
+        std::vector<size_t> members;
+        for (size_t i = 0; i < g_fighters.size(); ++i)
+            if (g_fighters[i].faction == faction && g_fighters[i].holdout == holdout && g_fighters[i].alive &&
+                !g_fighters[i].despawned)
+                members.push_back(i);
+        for (size_t k = 0; k < members.size(); k += 2) {
+            Fighter& f = g_fighters[members[k]];
+            if (f.pursuing) continue;  // pursuit already moved it; the stalemate push skips it
+            if (ammoWalkingBack(f)) continue;  // 0.5.5: an empty fighter walks to its anchor, not to the push
+            KeroVec3 point{};
+            point.x = f.pos.x + (target.x - f.pos.x) * 0.6f;
+            point.y = f.pos.y + (target.y - f.pos.y) * 0.6f;
+            point.z = f.pos.z + (target.z - f.pos.z) * 0.6f;
+            g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
+            const KeroHandle enemy = chooseTarget(f, false);
+            if (handleValid(enemy)) g_api->ped_fight(g_api->context, f.h, enemy);
+        }
     }
 }
 
@@ -5348,7 +5617,7 @@ float nearestEnemyDistance(const Fighter& f, int* factionOut) {
     int bf = -1;
     for (const Fighter& o : g_fighters) {
         if (!o.alive || o.despawned) continue;
-        if (!areEnemies(f.faction, o.faction)) continue;
+        if (!areEnemiesEx(f.faction, f.holdout, o.faction, o.holdout)) continue;
         const float d = dist3(f.pos, o.pos);
         if (d < best) { best = d; bf = o.faction; }
     }
@@ -5427,13 +5696,10 @@ void pursuitPass(double dt) {
     for (PursuitEpisode& e : g_pursueEpisode) e.seen = false;
 
     // Faction list this war, animals and the standalone police pseudo-faction (recruited law peds when no law
-    // plan exists; 0.5.3) included. Every index used with g_plans/g_anchor below stays guarded by
-    // faction < g_planCount / faction < kMaxFactions, and g_pursuit is sized kSideCount = 6.
+    // plan exists; 0.5.3; truce police during a police truce) included. Every index used with g_plans/g_anchor
+    // below stays guarded by faction < g_planCount / faction < kMaxFactions, and g_pursuit is sized kSideCount = 6.
     int factions[kMaxFactions + 2];
-    int factionCount = 0;
-    for (int i = 0; i < g_planCount; ++i) factions[factionCount++] = i;
-    if (g_animalCount > 0) factions[factionCount++] = kAnimalFaction;
-    if (factionAlive(kPoliceFaction) > 0) factions[factionCount++] = kPoliceFaction;
+    const int factionCount = tacticalFactions(factions, kMaxFactions + 2);
 
     struct PairDist { int faction; int target; float dist; };
     PairDist pairs[kPursuitMemo];
@@ -5452,132 +5718,147 @@ void pursuitPass(double dt) {
     for (int oi = 0; oi < factionCount; ++oi) {
         const int faction = factions[(start + oi) % factionCount];
         if (factionAlive(faction) <= 0) continue;
-        KeroVec3 own{};
-        if (!factionCentroid(faction, own)) continue;
+        // 0.5.6 police truce: a gang runs two tactical groups, its main body and its holdout fighters. Each group
+        // has its own enemies, squad target and reissue timer (g_pursuit / g_holdoutPursuit). Without a truce every
+        // gang fighter has holdout=false, so there is only the main group.
+        const bool truceGroups = g_truceActive && g_warPoliceTruce && isGangFaction(faction);
+        for (int gi = 0; gi < (truceGroups ? 2 : 1); ++gi) {
+            const bool holdout = gi == 1;
+            KeroVec3 own{};
+            if (!groupCentroid(faction, holdout, own)) continue;
 
-        FactionPursuit& fp = g_pursuit[faction];
-        fp.reissue += dt;
-        bool reissue = fp.reissue >= kPursuitReissue;
+            FactionPursuit& fp = holdout ? g_holdoutPursuit[faction] : g_pursuit[faction];
+            fp.reissue += dt;
+            bool reissue = fp.reissue >= kPursuitReissue;
 
-        // Gather on-foot living members.
-        int members[kPursuitRoster];
-        int memberCount = 0;
-        for (size_t i = 0; i < g_fighters.size() && memberCount < kPursuitRoster; ++i) {
-            const Fighter& f = g_fighters[i];
-            if (f.faction != faction || !f.alive || f.despawned || f.inVehicle || f.aaRole) continue;
-            if (ammoWalkingBack(f)) continue;  // 0.5.5: empty fighters retreat to the anchor instead of pursuing
-            members[memberCount++] = int(i);
-        }
-        if (memberCount == 0) continue;
-        if (reissue) fp.reissue = 0.0;
-
-        // Squad target: nearest enemy faction's nearest ped. Individual: chosen per fighter.
-        int squadTarget = -1;
-        KeroHandle squadPed{};
-        KeroVec3 squadPos{};
-        if (g_pursuitMode == 0) {
-            float best = 1e9f;
-            for (int j = 0; j < factionCount; ++j) {
-                const int other = factions[j];
-                if (other == faction || !areEnemies(faction, other)) continue;
-                if (factionAlive(other) <= 0 || pursueCooling(faction, other, now)) continue;
-                KeroVec3 c{};
-                if (!factionCentroid(other, c)) continue;
-                const float d = dist3(own, c);
-                if (d < best) { best = d; squadTarget = other; }
+            // Gather on-foot living members of this group.
+            int members[kPursuitRoster];
+            int memberCount = 0;
+            for (size_t i = 0; i < g_fighters.size() && memberCount < kPursuitRoster; ++i) {
+                const Fighter& f = g_fighters[i];
+                if (f.faction != faction || f.holdout != holdout || !f.alive || f.despawned || f.inVehicle ||
+                    f.aaRole)
+                    continue;
+                if (ammoWalkingBack(f)) continue;  // 0.5.5: empty fighters retreat to the anchor instead of pursuing
+                members[memberCount++] = int(i);
             }
-            if (squadTarget >= 0) {
-                float bestPed = 1e9f;
-                for (const Fighter& o : g_fighters) {
-                    if (!o.alive || o.despawned || o.faction != squadTarget) continue;
-                    const float d = dist3(own, o.pos);
-                    if (d < bestPed) { bestPed = d; squadPed = o.h; squadPos = o.pos; }
-                }
-            }
-            if (squadTarget != fp.target && squadTarget >= 0) reissue = true;  // fresh target chases now
-            fp.target = squadTarget;
-            fp.targetPed = squadPed;
-        }
+            if (memberCount == 0) continue;
+            if (reissue) fp.reissue = 0.0;
 
-        // Cover style keeps about a quarter of the faction (at least one) as anchors holding the line.
-        bool anchor[kPursuitRoster] = {};
-        if (g_pursuitMode == 0 && g_combatStyle == 2 && memberCount > 0) {
-            const KeroVec3 holdAt = faction < kMaxFactions ? g_anchor[faction] : g_zoneCentre;
-            const int anchorCount = std::max(1, (memberCount + 3) / 4);
-            int chosen[kPursuitRoster] = {};
-            for (int a = 0; a < anchorCount; ++a) {
-                int pick = -1;
-                float pickD = 1e9f;
-                for (int mi = 0; mi < memberCount; ++mi) {
-                    if (chosen[mi]) continue;
-                    const float d = dist3(g_fighters[members[mi]].pos, holdAt);
-                    if (d < pickD) { pickD = d; pick = mi; }
-                }
-                if (pick < 0) break;
-                chosen[pick] = 1;
-                anchor[pick] = true;
-            }
-        }
-
-        if (g_pursuitMode == 0 && squadTarget < 0) continue;  // every enemy faction is cooling
-
-        for (int mi = 0; mi < memberCount; ++mi) {
-            if (anchor[mi]) continue;
-            Fighter& f = g_fighters[members[mi]];
-            const float nearest = nearestEnemyDistance(f);
-            const bool idle = nearest > engage || (now - f.lastActivity) >= kPursuitIdle;
-            if (!idle) continue;
-
-            int tFac = -1;
-            KeroHandle tPed{};
-            KeroVec3 tPos{};
+            // Squad target: nearest enemy group's nearest ped. Individual: chosen per fighter.
+            int squadTarget = -1;
+            bool squadHoldout = false;
+            KeroHandle squadPed{};
+            KeroVec3 squadPos{};
             if (g_pursuitMode == 0) {
-                tFac = squadTarget;
-                tPed = squadPed;
-                tPos = squadPos;
-            } else {
                 float best = 1e9f;
-                for (const Fighter& o : g_fighters) {
-                    if (!o.alive || o.despawned) continue;
-                    if (!areEnemies(faction, o.faction)) continue;
-                    if (pursueCooling(faction, o.faction, now)) continue;
-                    const float d = dist3(f.pos, o.pos);
-                    if (d < best) { best = d; tFac = o.faction; tPed = o.h; tPos = o.pos; }
+                for (int j = 0; j < factionCount; ++j) {
+                    const int other = factions[j];
+                    for (int ti = 0; ti < 2; ++ti) {
+                        const bool otherHoldout = ti == 1;
+                        if (otherHoldout && !isGangFaction(other)) continue;
+                        if (other == faction && otherHoldout == holdout) continue;
+                        if (!areEnemiesEx(faction, holdout, other, otherHoldout)) continue;
+                        if (pursueCooling(faction, other, now)) continue;
+                        KeroVec3 c{};
+                        if (!groupCentroid(other, otherHoldout, c)) continue;
+                        const float d = dist3(own, c);
+                        if (d < best) { best = d; squadTarget = other; squadHoldout = otherHoldout; }
+                    }
                 }
-                if (tFac < 0) continue;  // every nearby enemy faction is cooling
+                if (squadTarget >= 0) {
+                    float bestPed = 1e9f;
+                    for (const Fighter& o : g_fighters) {
+                        if (!o.alive || o.despawned || o.faction != squadTarget || o.holdout != squadHoldout) continue;
+                        const float d = dist3(own, o.pos);
+                        if (d < bestPed) { bestPed = d; squadPed = o.h; squadPos = o.pos; }
+                    }
+                }
+                if (squadTarget != fp.target && squadTarget >= 0) reissue = true;  // fresh target chases now
+                fp.target = squadTarget;
+                fp.targetPed = squadPed;
             }
-            if (!handleValid(tPed)) continue;
 
-            const float d = dist3(f.pos, tPos);
-            if (d <= engage) {
-                ++g_engagedCount;  // engaged fighters accrue no pursuit failures
-                if (orders < kPursuitBudget) {
-                    g_api->ped_fight(g_api->context, f.h, tPed);
-                    ++orders;
-                    ++g_pursuitOrders;
-                    ++g_pursuitFights;
-                    // Assault/Cover as selected; Cover keeps the ped using cover once it is close.
-                    g_api->ped_combat_style(g_api->context, f.h, combatPreset());
+            // Cover style keeps about a quarter of the group (at least one) as anchors holding the line.
+            bool anchor[kPursuitRoster] = {};
+            if (g_pursuitMode == 0 && g_combatStyle == 2 && memberCount > 0) {
+                const KeroVec3 holdAt = faction < kMaxFactions ? g_anchor[faction] : g_zoneCentre;
+                const int anchorCount = std::max(1, (memberCount + 3) / 4);
+                int chosen[kPursuitRoster] = {};
+                for (int a = 0; a < anchorCount; ++a) {
+                    int pick = -1;
+                    float pickD = 1e9f;
+                    for (int mi = 0; mi < memberCount; ++mi) {
+                        if (chosen[mi]) continue;
+                        const float d = dist3(g_fighters[members[mi]].pos, holdAt);
+                        if (d < pickD) { pickD = d; pick = mi; }
+                    }
+                    if (pick < 0) break;
+                    chosen[pick] = 1;
+                    anchor[pick] = true;
                 }
-            } else {
-                ++g_pursuingCount;
-                f.pursuing = true;
-                notePair(faction, tFac, d);
-                if (reissue && orders < kPursuitBudget) {
-                    // Standoff point engaged-range short of the target, with a +/-6 m lateral spread so
-                    // members don't walk single-file.
-                    float dx = f.pos.x - tPos.x, dy = f.pos.y - tPos.y;
-                    float len = std::sqrt(dx * dx + dy * dy);
-                    if (len < 0.5f) { dx = 1.f; dy = 0.f; len = 1.f; }
-                    const float ux = dx / len, uy = dy / len;
-                    const float lateral = float((mi % 3) - 1) * 6.f;
-                    KeroVec3 point{};
-                    point.x = tPos.x + ux * engage - uy * lateral;
-                    point.y = tPos.y + uy * engage + ux * lateral;
-                    point.z = tPos.z;
-                    g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
-                    ++orders;
-                    ++g_pursuitOrders;
+            }
+
+            if (g_pursuitMode == 0 && squadTarget < 0) continue;  // every enemy group is cooling or empty
+
+            for (int mi = 0; mi < memberCount; ++mi) {
+                if (anchor[mi]) continue;
+                Fighter& f = g_fighters[members[mi]];
+                const float nearest = nearestEnemyDistance(f);
+                const bool idle = nearest > engage || (now - f.lastActivity) >= kPursuitIdle;
+                if (!idle) continue;
+
+                int tFac = -1;
+                KeroHandle tPed{};
+                KeroVec3 tPos{};
+                if (g_pursuitMode == 0) {
+                    tFac = squadTarget;
+                    tPed = squadPed;
+                    tPos = squadPos;
+                } else {
+                    float best = 1e9f;
+                    for (const Fighter& o : g_fighters) {
+                        if (!o.alive || o.despawned) continue;
+                        if (!areEnemiesEx(faction, holdout, o.faction, o.holdout)) continue;
+                        if (pursueCooling(faction, o.faction, now)) continue;
+                        const float d = dist3(f.pos, o.pos);
+                        if (d < best) { best = d; tFac = o.faction; tPed = o.h; tPos = o.pos; }
+                    }
+                    if (tFac < 0) continue;  // every nearby enemy is cooling
+                }
+                if (!handleValid(tPed)) continue;
+
+                const float d = dist3(f.pos, tPos);
+                if (d <= engage) {
+                    ++g_engagedCount;  // engaged fighters accrue no pursuit failures
+                    if (orders < kPursuitBudget) {
+                        g_api->ped_fight(g_api->context, f.h, tPed);
+                        ++orders;
+                        ++g_pursuitOrders;
+                        ++g_pursuitFights;
+                        // Assault/Cover as selected; Cover keeps the ped using cover once it is close.
+                        g_api->ped_combat_style(g_api->context, f.h, combatPreset());
+                    }
+                } else {
+                    ++g_pursuingCount;
+                    f.pursuing = true;
+                    notePair(faction, tFac, d);
+                    if (reissue && orders < kPursuitBudget) {
+                        // Standoff point engaged-range short of the target, with a +/-6 m lateral spread so
+                        // members don't walk single-file.
+                        float dx = f.pos.x - tPos.x, dy = f.pos.y - tPos.y;
+                        float len = std::sqrt(dx * dx + dy * dy);
+                        if (len < 0.5f) { dx = 1.f; dy = 0.f; len = 1.f; }
+                        const float ux = dx / len, uy = dy / len;
+                        const float lateral = float((mi % 3) - 1) * 6.f;
+                        KeroVec3 point{};
+                        point.x = tPos.x + ux * engage - uy * lateral;
+                        point.y = tPos.y + uy * engage + ux * lateral;
+                        point.z = tPos.z;
+                        g_api->ped_go_to(g_api->context, f.h, point, 1.0f);
+                        ++orders;
+                        ++g_pursuitOrders;
+                    }
                 }
             }
         }
@@ -5908,6 +6189,272 @@ void releaseAllRecruits(const char* why) {
         if (f.recruit) releaseRecruit(f, why);
 }
 
+// ---- police truce (0.5.6) -----------------------------------------------------------------------
+// Truce police are adopted ambient law peds (ped_adopt) tracked as Fighter entries with faction =
+// kPoliceFaction and truceCop set. They are handed back with ped_release (side and tasks restored) and are NEVER
+// despawned: Kerosene refuses despawn on adopted peds. They do not touch the recruit counters or the ammo system.
+void releaseTruceCop(Fighter& f, const char* why, bool died) {
+    if (!f.truceCop || f.despawned) return;
+    if (g_api && handleValid(f.h)) {
+        if (hasAdopt()) {
+            const int32_t rc = g_api->ped_release(g_api->context, f.h);
+            if (rc != KEROSENE_OK && g_elapsed - g_truceWarnAt >= 10.0) {
+                g_truceWarnAt = g_elapsed;
+                logf(KEROSENE_LOG_WARNING, "truce: ped_release failed rc %d; the truce police entry is dropped anyway",
+                     int(rc));
+            }
+        } else if (f.homeSide) {
+            g_api->ped_set_side(g_api->context, f.h, f.homeSide);
+        }
+    }
+    removeBlip(f);
+    f.despawned = true;  // never handed to cleanupNow/despawnBatch
+    f.alive = false;
+    if (died) ++g_trucePoliceKilled; else ++g_trucePoliceReleased;
+    logf(KEROSENE_LOG_INFO, "truce police: %s (%s)", died ? "died" : "released", why);
+}
+
+// Release every truce police entry still in the fighter list (never despawns) and, with erase, drop those
+// entries from the list. Dead ones already went through releaseTruceCop in pollFighters; erasing them too keeps
+// the list clean for what follows.
+int releaseAllTrucePolice(const char* why, bool erase) {
+    int released = 0;
+    for (size_t i = 0; i < g_fighters.size();) {
+        Fighter& f = g_fighters[i];
+        if (!f.truceCop) { ++i; continue; }
+        if (!f.despawned) {
+            releaseTruceCop(f, why, false);
+            ++released;
+        }
+        if (erase) {
+            g_fighters.erase(g_fighters.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
+    }
+    return released;
+}
+
+int trucePoliceAlive() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.truceCop && f.alive && !f.despawned) ++n;
+    return n;
+}
+int truceHoldoutsAlive() {
+    int n = 0;
+    for (const Fighter& f : g_fighters)
+        if (f.holdout && f.alive && !f.despawned) ++n;
+    return n;
+}
+
+// Any ped the war already owns or holds: fighters (including dead entries not yet cleared, recruits and truce
+// police), pending spawns, and car/air/transport crews still seated. Such peds are not "ambient" police.
+bool isWarOwnedHandle(const KeroHandle& h) {
+    for (const Fighter& f : g_fighters)
+        if (!f.despawned && sameHandle(f.h, h)) return true;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingMutex);
+        for (const Fighter& f : g_pending)
+            if (sameHandle(f.h, h)) return true;
+    }
+    for (const CarRun& c : g_cars)
+        for (int i = 0; i < c.crewCount && i < kCarCrewCap; ++i)
+            if (handleValid(c.crew[i]) && sameHandle(c.crew[i], h)) return true;
+    for (const AircraftRun& a : g_aircraft)
+        for (int i = 0; i < a.crewCount && i < kAirCrewCap; ++i)
+            if (handleValid(a.crew[i]) && sameHandle(a.crew[i], h)) return true;
+    for (const TransportRun& t : g_transports)
+        for (int i = 0; i < t.crewCount && i < kTrCrewCap; ++i)
+            if (handleValid(t.crew[i]) && sameHandle(t.crew[i], h)) return true;
+    return false;
+}
+
+// Drop every pursuit cooldown, stalled episode and squad target so a truce start or end is not blocked by a
+// chase from the previous state.
+void resetPursuitState() {
+    for (int i = 0; i < kSideCount; ++i) g_pursuit[i] = FactionPursuit{};
+    for (int i = 0; i < kMaxFactions; ++i) g_holdoutPursuit[i] = FactionPursuit{};
+    for (int i = 0; i < kPursuitMemo; ++i) {
+        g_pursueMemo[i] = PursuitMemo{};
+        g_pursueEpisode[i] = PursuitEpisode{};
+    }
+    for (Fighter& f : g_fighters) f.pursuing = false;
+    g_pursuingCount = 0;
+    g_engagedCount = 0;
+}
+
+// Adopt ambient law peds as truce police (Fighter entries on kPoliceFaction, truceCop set). Stops when the list
+// runs out or ped_adopt answers KEROSENE_LIMIT (the world-ped cap). Returns how many were adopted.
+int adoptTrucePolice(const KeroHandle* ambient, int count) {
+    int adopted = 0, failed = 0;
+    for (int i = 0; i < count; ++i) {
+        const KeroHandle h = ambient[i];
+        if (!handleValid(h) || isWarOwnedHandle(h)) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, h, &info) != KEROSENE_OK || info.alive != 1) continue;
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        const int32_t rc = g_api->ped_adopt(g_api->context, h, KEROSENE_ADOPT_MISSION);
+        if (rc == KEROSENE_LIMIT) {
+            if (g_elapsed - g_truceWarnAt >= 10.0) {
+                g_truceWarnAt = g_elapsed;
+                logf(KEROSENE_LOG_INFO, "truce: world-ped cap reached (%d owned); %d police adopted this pass",
+                     ownedPedCount(), adopted);
+            }
+            break;
+        }
+        if (rc != KEROSENE_OK) {
+            ++failed;
+            if (g_elapsed - g_truceWarnAt >= 10.0) {
+                g_truceWarnAt = g_elapsed;
+                logf(KEROSENE_LOG_WARNING, "truce: ped_adopt failed rc %d for an ambient police ped", int(rc));
+            }
+            continue;
+        }
+        Fighter f{};
+        f.h = h;
+        f.faction = kPoliceFaction;
+        f.type = FT_LAW;
+        f.alive = true;
+        f.configured = false;
+        f.accuracy = randomAccuracy();
+        f.hp = float(info.health);
+        f.pos = info.pos;
+        f.adopted = true;
+        f.truceCop = true;
+        f.recruit = false;
+        f.homeSide = info.home_side;
+        f.model = info.model;
+        f.lastActivity = g_elapsed;
+        // Side -> g_sides[kPoliceFaction], war combat style, war accuracy, blip. Truce police keep their own
+        // weapons: no loadout, no finite-ammo cap, no ammo tracking, no recruit number.
+        configureFighter(f);
+        g_fighters.push_back(f);
+        ++adopted;
+    }
+    if (adopted > 0)
+        logf(KEROSENE_LOG_INFO, "truce: adopted %d ambient police as truce police%s (%d alive)", adopted,
+             failed ? " (some ped_adopt calls failed)" : "", trucePoliceAlive());
+    return adopted;
+}
+
+// Start the truce: adopt the ambient police found, split every gang into main body and holdout group, flip the
+// relation matrix and drop stale pursuit state so the police (and holdouts) become the targets at once.
+void startTruce(const KeroHandle* ambient, int ambientCount) {
+    if (g_truceActive) return;
+    if (adoptTrucePolice(ambient, ambientCount) <= 0) {
+        if (g_elapsed - g_truceWarnAt >= 10.0) {
+            g_truceWarnAt = g_elapsed;
+            logf(KEROSENE_LOG_WARNING,
+                 "truce: %d ambient police in the area (need %d) but none could be adopted; truce not started",
+                 ambientCount, g_warTruceNeed);
+        }
+        return;
+    }
+    g_truceActive = true;
+    g_truceStartAt = g_elapsed;
+    g_truceNoPoliceSec = 0.0;
+    ++g_truceStarts;
+    int holdouts = 0, gangs = 0;
+    for (int i = 0; i < g_planCount; ++i)
+        if (isGangFaction(i)) ++gangs;
+    for (Fighter& f : g_fighters) {
+        if (!f.alive || f.despawned || f.animal || f.truceCop) continue;
+        f.holdout = isGangFaction(f.faction) && truceRollHoldout();
+        if (f.holdout) ++holdouts;
+        const uint32_t side = fighterSideFor(f.faction, f.holdout);
+        if (side && handleValid(f.h)) g_api->ped_set_side(g_api->context, f.h, side);
+        f.lastActivity = g_elapsed;  // fresh idle clock for the new target set
+    }
+    applyRelations();
+    resetPursuitState();
+    g_retargetTimer = 3.0;  // fresh fight orders on the next tick
+    g_pursueTimer = 1.0;    // and a pursuit pass right away
+    logf(KEROSENE_LOG_INFO,
+         "pedwar: truce: %d ambient police in the area (need %d): %d gangs pause, %d holdouts keep fighting",
+         ambientCount, g_warTruceNeed, gangs, holdouts);
+}
+
+// End the truce: normal relations, holdout flags cleared and fighters back on their faction sides, surviving
+// truce police released, stale pursuit state dropped, cooldown started.
+void endTruce(const char* why) {
+    if (!g_truceActive) return;
+    const double held = g_elapsed - g_truceStartAt;
+    const int holdouts = truceHoldoutsAlive();
+    g_truceSeconds += held;
+    g_truceActive = false;
+    g_truceCooldownUntil = g_elapsed + kTruceCooldown;
+    g_truceNoPoliceSec = 0.0;
+    const int released = releaseAllTrucePolice(why, true);  // ped_release, never despawn
+    for (Fighter& f : g_fighters) {
+        if (!f.holdout) continue;
+        f.holdout = false;
+        if (f.alive && !f.despawned && handleValid(f.h)) {
+            const uint32_t side = fighterSideFor(f.faction, false);
+            if (side) g_api->ped_set_side(g_api->context, f.h, side);
+        }
+        f.lastActivity = g_elapsed;
+    }
+    applyRelations();
+    resetPursuitState();
+    g_retargetTimer = 3.0;
+    g_pursueTimer = 1.0;
+    logf(KEROSENE_LOG_INFO,
+         "pedwar: truce over after %.0f s: %s; %d truce police released, %d killed this war, %d holdouts back to "
+         "their gangs, cooldown %.0f s",
+         held, why, released, g_trucePoliceKilled, holdouts, kTruceCooldown);
+}
+
+// War stop / shutdown: finish an active truce without UI choreography. Truce police are released (entries kept
+// and marked despawned so the cleanup paths skip them), holdout flags are dropped and the normal relation matrix
+// is restored for the next war.
+void stopTruce(const char* why) {
+    if (g_truceActive) g_truceSeconds += g_elapsed - g_truceStartAt;
+    g_truceActive = false;
+    g_truceNoPoliceSec = 0.0;
+    releaseAllTrucePolice(why, false);
+    for (Fighter& f : g_fighters) f.holdout = false;
+    resetPursuitState();
+    applyRelations();  // g_truceActive is false: normal matrix
+}
+
+// 1 Hz pass on the UI fiber. Counts living ambient law peds inside the war zone (g_zoneCentre, g_radius: the
+// same circle the war and the recruit scan use), starts the truce when enough are present and the cooldown has
+// elapsed, keeps adopting newcomers while it runs (cap permitting), and ends it once no truce police are alive
+// and no ambient police are present for kTruceEndHysteresis seconds.
+void trucePass(double sinceLast) {
+    if (!g_warActive || !g_warPoliceTruce || !g_api || !hasAdopt()) return;
+    KeroHandle near[64] = {};
+    const int found = int(g_api->peds_near(g_api->context, g_zoneCentre, float(g_radius), near, 64));
+    KeroHandle ambient[64] = {};
+    int ambientCount = 0;
+    for (int i = 0; i < found && ambientCount < 64; ++i) {
+        if (!handleValid(near[i]) || isWarOwnedHandle(near[i])) continue;
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        if (g_api->ped_info(g_api->context, near[i], &info) != KEROSENE_OK) continue;
+        if (info.alive != 1) continue;
+        if (info.flags & (KEROSENE_PEDFLAG_PLAYER | KEROSENE_PEDFLAG_BODYGUARD)) continue;
+        if (info.category != KEROSENE_CATEGORY_LAW && !isLawGroup(info)) continue;
+        ambient[ambientCount++] = near[i];
+    }
+    g_truceLastAmbient = ambientCount;
+    if (!g_truceActive) {
+        if (ambientCount >= g_warTruceNeed && g_elapsed >= g_truceCooldownUntil) startTruce(ambient, ambientCount);
+        return;
+    }
+    // Active truce: newcomers are adopted as extra truce police while the ped cap allows.
+    if (ambientCount > 0) adoptTrucePolice(ambient, ambientCount);
+    const int live = trucePoliceAlive();
+    if (live == 0 && ambientCount == 0) {
+        g_truceNoPoliceSec += sinceLast;
+        if (g_truceNoPoliceSec >= kTruceEndHysteresis) endTruce("no police left in the area");
+    } else {
+        g_truceNoPoliceSec = 0.0;
+    }
+}
+
 void recruitPass() {
     if (!g_warActive || g_ambientRecruits <= 0 || !hasWorld(g_api)) return;
     const int cap = g_effectiveCap > 0 ? g_effectiveCap : std::min(g_maxTotal, worldPedLimit());
@@ -6008,7 +6555,10 @@ void recruitPass() {
                 }
             }
         }
-        const uint32_t side = g_sides[faction];
+        // 0.5.6 police truce: a gang recruit joining during a truce rolls the holdout chance; fighterSideFor puts
+        // it on the holdout side for the ped_set_side calls below, and configureFighter re-applies the same side.
+        const bool hold = g_truceActive && g_warPoliceTruce && isGangFaction(faction) && truceRollHoldout();
+        const uint32_t side = fighterSideFor(faction, hold);
 
         bool adopted = false;
         if (adoptable) {
@@ -6031,7 +6581,7 @@ void recruitPass() {
                 continue;
             }
             g_api->ped_set_side(g_api->context, near[i], side);
-            const KeroHandle target = nearestEnemyPed(faction, info.pos);
+            const KeroHandle target = nearestEnemyPed(faction, hold, info.pos);
             if (handleValid(target)) g_api->ped_fight(g_api->context, near[i], target);
         }
 
@@ -6050,6 +6600,7 @@ void recruitPass() {
         f.model = info.model;
         f.lastActivity = g_elapsed;
         f.recruitNo = ++g_recruitSerial;  // 0.5.3: every adopted ped gets a stable, gap-free number
+        f.holdout = hold;
         if (adopted) configureFighter(f);
         if (adopted && g_warFiniteAmmo && hasAmmoSet()) f.ammoFinite = true;  // 0.5.5: adopted recruit ran with a budget
         g_fighters.push_back(f);
@@ -6133,6 +6684,13 @@ void tickWar(double dt) {
             g_aaTimer = 0.0;
             updateAntiAir();
         }
+        // 0.5.6 police truce: 1 Hz scan/state machine on the UI fiber (before the pursuit pass below).
+        g_truceTimer += dt;
+        if (g_truceTimer >= 1.0) {
+            const double truceDt = g_truceTimer;
+            g_truceTimer = 0.0;
+            trucePass(truceDt);
+        }
         // 0.5.5 finite ammo: every tick, at most kAmmoChecksPerTick cheap ped_ammo_get calls (round robin).
         if (g_warFiniteAmmo) ammoEmptyPass();
     }
@@ -6165,18 +6723,23 @@ void tickWar(double dt) {
         for (const CarRun& c : g_cars)
             if (c.state != CAR_EMPTY) ++activeCars;
         const int wanted = g_api->wanted_get(g_api->context);
+        // 0.5.6 police truce: active flag, living truce police, holdout fighters alive.
+        const int truceOn = g_truceActive ? 1 : 0;
+        const int trucePol = trucePoliceAlive();
+        const int truceHold = truceHoldoutsAlive();
         if (g_warEscalation)
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, tier %d, truce %d police %d holdouts %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier());
+                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, factionTier(), truceOn, trucePol,
+                 truceHold);
         else
             logf(KEROSENE_LOG_INFO,
                  "telemetry t=%.0f s: %s (alive/dead), animals %d; spawned %d, pushes %d, waves %d, cars %d/%d, "
-                 "wanted %d, pursuing %d, engaged %d, catch-ups %d",
+                 "wanted %d, pursuing %d, engaged %d, catch-ups %d, truce %d police %d holdouts %d",
                  g_elapsed, perText, factionAlive(kAnimalFaction), g_spawnedTotal, g_pushes, g_wavesSent, activeCars,
-                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps);
+                 g_carsSent, wanted, g_pursuingCount, g_engagedCount, catchUps, truceOn, trucePol, truceHold);
         for (const AircraftRun& a : g_aircraft)
             logf(KEROSENE_LOG_INFO, "air %d alt %.0f m dist %.0f m pilot %s", a.index, double(a.altitude),
                  double(a.dist), a.pilotOk ? "ok" : "dead");
@@ -6316,6 +6879,10 @@ void KEROSENE_CALL onCleanNow(void*) {
         if (f.blip > 0) ++blips;
         removeBlip(f);
     }
+    // 0.5.6 police truce: defensive - an idle Clean Now must never hand adopted truce police to cleanupNow.
+    g_truceActive = false;
+    releaseAllTrucePolice("cleanup", false);
+    for (Fighter& f : g_fighters) f.holdout = false;
     std::vector<Fighter> leftovers;
     leftovers.swap(g_fighters);
     {
@@ -6361,6 +6928,10 @@ void KEROSENE_CALL onAllFactionsGender(void*, int32_t value) {
 }
 void KEROSENE_CALL onAmbientRecruits(void*, int32_t value) { g_ambientRecruits = clampInt(value, 0, 24); }
 void KEROSENE_CALL onRecruitRadius(void*, int32_t value) { g_recruitRadius = clampInt(value, 50, 300); }
+// 0.5.6 police truce rows (snapshotted in startWar, so changes take effect next war).
+void KEROSENE_CALL onPoliceTruce(void*, int32_t value) { g_policeTruce = value ? 1 : 0; }
+void KEROSENE_CALL onPoliceNeeded(void*, int32_t value) { g_policeNeededIdx = clampInt(value, 0, 3); }
+void KEROSENE_CALL onTruceHoldouts(void*, int32_t value) { g_truceHoldoutIdx = clampInt(value, 0, 3); }
 void KEROSENE_CALL onAaGangs(void*, int32_t value) { g_aaGangs = value ? 1 : 0; }
 // 0.5.5 finite ammo rows. 0.5.5 review (M2): the settings are frozen for a war (snapshot in startWar), so
 // changing Finite Ammo, Ammo per Fighter or When Empty mid-war takes effect next war; nothing in a running war
@@ -6459,6 +7030,9 @@ const char* const kTrModeOptions[] = {"Auto", "Cars only", "Mixed"};
 // 0.5.5 finite ammo option lists (counts passed to add_list must match these sizes: 4 and 3).
 const char* const kAmmoBudgetOptions[] = {"60 rounds", "120 rounds", "240 rounds", "480 rounds"};
 const char* const kAmmoEmptyOptions[] = {"Melee", "Retreat", "Resupply at anchor"};
+// 0.5.6 police truce option lists (counts passed to add_list must match these sizes: 4 and 4).
+const char* const kPoliceNeededOptions[] = {"2 police", "4 police", "6 police", "8 police"};
+const char* const kTruceHoldoutOptions[] = {"0%", "10%", "25%", "40%"};
 
 void buildMenus() {
     void* ctx = g_api->context;
@@ -6539,6 +7113,17 @@ void buildMenus() {
                                 "How far around the zone recruits are taken (50-300 m; 0 follows the zone radius).",
                                 g_recruitRadius >= 50 ? g_recruitRadius : g_radius, 50, 300, 10, "%d m",
                                 onRecruitRadius, nullptr));
+        // 0.5.6 police truce: saved rows, snapshotted at startWar. Gang-vs-gang wars only (no law faction).
+        saveItem(g_api->add_toggle(ctx, g_factionsMenu, "Police truce",
+                                   "Gang-vs-gang wars only: enough ambient police in the zone make the gangs hold "
+                                   "fire while a share of each gang keeps fighting. Takes effect next war.",
+                                   g_policeTruce, onPoliceTruce, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Police needed",
+                                 "Ambient police in the zone needed to start a truce. Takes effect next war.",
+                                 kPoliceNeededOptions, 4, g_policeNeededIdx, onPoliceNeeded, nullptr));
+        saveItem(g_api->add_list(ctx, g_factionsMenu, "Truce holdouts",
+                                 "Share of each gang that keeps fighting during a truce. Takes effect next war.",
+                                 kTruceHoldoutOptions, 4, g_truceHoldoutIdx, onTruceHoldouts, nullptr));
     }
 
     if (g_combatMenu) {
@@ -6717,6 +7302,21 @@ int32_t addonInit(const KeroseneApiV1* api) {
     }
     g_sidesMade = false;
     for (int i = 0; i < kSideCount; ++i) g_sides[i] = 0;
+    for (int i = 0; i < kMaxFactions; ++i) g_holdoutSides[i] = 0;
+    // 0.5.6 police truce runtime state starts clean; the saved settings are clamped below.
+    g_truceActive = false;
+    g_truceTimer = 0.0;
+    g_truceStartAt = 0.0;
+    g_truceCooldownUntil = 0.0;
+    g_truceNoPoliceSec = 0.0;
+    g_truceLastAmbient = 0;
+    g_truceStarts = g_trucePoliceKilled = g_trucePoliceReleased = 0;
+    g_truceSeconds = 0.0;
+    g_truceRelFailLogged = false;
+    g_truceWarnAt = -1e9;
+    g_warPoliceTruce = false;
+    g_warTruceNeed = 4;
+    g_warTruceHoldoutPct = 25;
     g_world = hasWorld(api);
 
     if (!KEROSENE_API_HAS(api, menu_create) || !KEROSENE_API_HAS(api, add_info) ||
@@ -6749,6 +7349,10 @@ int32_t addonInit(const KeroseneApiV1* api) {
     g_finiteAmmo = g_finiteAmmo ? 1 : 0;
     g_ammoBudgetIdx = clampInt(g_ammoBudgetIdx, 0, 3);
     g_ammoEmpty = clampInt(g_ammoEmpty, 0, 2);
+    // 0.5.6 police truce: clamp the saved values (indices into kPoliceNeededChoices / kTruceHoldoutChoices).
+    g_policeTruce = g_policeTruce ? 1 : 0;
+    g_policeNeededIdx = clampInt(g_policeNeededIdx, 0, 3);
+    g_truceHoldoutIdx = clampInt(g_truceHoldoutIdx, 0, 3);
     g_rndState = unsigned(std::time(nullptr)) | 1u;
 
     void* ctx = api->context;
@@ -6779,7 +7383,7 @@ int32_t addonInit(const KeroseneApiV1* api) {
 
     makeSides();
     g_live = true;
-    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.5: World API found; menus ready.");
+    logLine(KEROSENE_LOG_INFO, "Ped War 0.5.6-dev: World API found; menus ready.");
     return KEROSENE_OK;
 }
 
@@ -6792,6 +7396,11 @@ void addonShutdown() {
             if (f.blip > 0) ++blips;
             removeBlip(f);
         }
+        // 0.5.6 police truce: hand adopted truce police back (ped_release, never despawned) and drop holdout flags
+        // before the remaining fighters go through cleanupNow.
+        g_truceActive = false;
+        releaseAllTrucePolice("addon shutdown", false);
+        for (Fighter& f : g_fighters) f.holdout = false;
         std::vector<Fighter> doomed;
         doomed.swap(g_fighters);
         {
@@ -6817,6 +7426,9 @@ void addonShutdown() {
     }
     g_fighters.clear();
     g_warActive = false;
+    g_truceActive = false;
+    g_truceTimer = 0.0;
+    g_truceNoPoliceSec = 0.0;
     g_world = false;
     g_api = nullptr;
 }
@@ -6836,7 +7448,7 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_info(KeroseneAddonInfoV1* o
     out->flags = 0;
     std::snprintf(out->id, sizeof out->id, "otattemita.pedwar");
     std::snprintf(out->name, sizeof out->name, "Ped War");
-    std::snprintf(out->version, sizeof out->version, "0.5.5");
+    std::snprintf(out->version, sizeof out->version, "0.5.6-dev");
     return KEROSENE_OK;
 }
 
