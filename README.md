@@ -514,26 +514,33 @@ war, and the World API has `ped_adopt`/`ped_release`. Otherwise the war runs nor
 `police truce off` (plus one `police truce: skipped this war (...)` line when the toggle was on but the war did
 not qualify).
 
-- **Area and detection**: once a second a scan looks for living ambient law peds (category LAW or a ped whose
-  side or home group is the COP police group) inside the war zone circle (zone centre, zone radius), capped at
-  the nearest 64 found. Peds the war already owns are not counted: living fighters, queued spawns, car, air and
-  transport crews, the player, bodyguards, and truce police already adopted. Own police-car crews and already
-  adopted truce police therefore never count as "ambient".
+- **Area and detection**: once a second a scan calls `peds_near` on the war zone circle (zone centre, zone radius)
+  for the nearest **128 peds of any kind** (Kerosene does not clamp the cap; the list comes from the game's
+  nearby-ped list around the player, sorted by distance to the player), then filters for living ambient law peds
+  (category LAW or a ped whose side or home group is the COP police group). War-owned peds are skipped after that
+  cut: living fighters, queued spawns, car, air and transport crews, the player, bodyguards, and truce police
+  already adopted. Own police-car crews and already adopted truce police therefore never count as "ambient", and
+  in a very dense scene peds beyond the 128th nearest are not seen that second. Law peds sitting in a vehicle are
+  skipped; they are picked up on a later scan once they are on foot.
 - **Truce start**: when at least **Police needed** ambient police are in the area and the 20 s cooldown after a
-  previous truce has elapsed, each of them is adopted with `ped_adopt` (up to the 48-ped world cap; a
-  `KEROSENE_LIMIT` stops the adoption for that pass and is logged once, and a truce does not start if none could
-  be adopted). They become `Fighter` entries on the police side (`kPoliceFaction`, the existing police
-  pseudo-faction that already counts in alive/dead telemetry and the end summary) marked as truce police. They are
-  adopted peds: they are never despawned. On death, on truce end, on war stop and on addon shutdown their
-  surviving handle is handed back with `ped_release` (original side and tasks restored). They are not recruits: no
-  recruit counters, no arm or ammo queue entries, never anti-air gunners, never relocated or caught up. While a
-  truce is active, further ambient police found by the 1 Hz scan are adopted as truce reinforcements while the
-  cap allows (logged, rate-limited).
+  previous truce has elapsed, they are adopted with `ped_adopt` (up to the 48-ped world cap; a `KEROSENE_LIMIT`
+  stops the adoption for that pass and is logged, rate-limited). The truce starts only when at least **Police
+  needed** of them were actually adopted; a short attempt hands back whatever was adopted and logs (rate-limited)
+  that not enough could be adopted. Adopted peds become `Fighter` entries on the police side (`kPoliceFaction`,
+  the existing police pseudo-faction that already counts in alive/dead telemetry and the end summary) marked as
+  truce police. They are adopted peds: they are never despawned. On death, on truce end, on war stop and on addon
+  shutdown their surviving handle is handed back with `ped_release` (original side and tasks restored). They are
+  not recruits: no recruit counters, no arm or ammo queue entries (escalation upgrades skip them too), never
+  anti-air gunners, never relocated or caught up. While a truce is active, further ambient police found by the
+  1 Hz scan are adopted as truce reinforcements while the cap allows (logged, rate-limited).
 - **Holdouts**: at truce start every living fighter of each gang faction is rolled once against **Truce
   holdouts**; the rolled ones become holdout fighters and are moved with `ped_set_side` to a per-gang holdout
   side (`pedwar_holdout_<gang>`; four extra addon sides, ten owned sides in total, within Kerosene's 16-side
-  limit). New spawns, recruits, and car, air and transport crews converted during the truce roll the same chance
-  and get the holdout side through one shared side helper. With 0% no holdout side is used.
+  limit; the base six are created once per session and the holdout sides only when a truce-eligible war starts,
+  each slot at most once). New spawns, recruits, and car, air and transport crews converted during the truce
+  roll the same chance and get the holdout side through one shared side helper; a crew keeps its roll only while
+  the truce is running, and a fighter only carries a holdout flag while a truce is active. With 0% no holdout
+  side is used.
 - **Relations during the truce** (applied with `side_relation` in both directions for every owned pair, since the
   native relationship call is one-way): gang main side vs gang main side NEUTRAL; holdout vs holdout (different
   gangs) HATE; holdout vs any main side NEUTRAL; holdout vs police HATE; main vs police HATE; police and animals
@@ -542,20 +549,25 @@ not qualify).
   holdouts); holdout fighters treat other gangs' holdouts and the police as enemies (not mains); police are
   enemies of every gang side. Retargeting, squad and individual pursuit, stalemate pushes and transport, car and
   air crew orders all go through the holdout-aware enemy test; each holdout group gets its own squad target and
-  pursuit state. Pursuit memos and episodes and all squad targets are reset when a truce starts and again when
-  it ends, so no stale stall or cooldown blocks either side. Holdout fighters are dropped from anti-air gunner
-  duty while they are holdouts. The police side is already in the pursuit and stalemate faction list while any
+  pursuit state. Pursuit cooldown memos and stall episodes are keyed by source group and target group (main body
+  or holdouts), so one group stalling on a target never puts the other group on cooldown; they, and all squad
+  targets, are reset when a truce starts and again when it ends, so no stale stall or cooldown blocks either
+  side. Holdout fighters are dropped from anti-air gunner duty at once when they roll holdout and the AA pass
+  re-picks main-side gunners. The police side is already in the pursuit and stalemate faction list while any
   truce police are alive.
-- **Truce end**: when no living truce police remain and the ambient count has been 0 for 3 s continuously
-  (hysteresis), the truce ends: the normal relation matrix is restored, holdout flags are cleared and living
-  fighters are put back on their faction sides, any surviving adopted truce police are released (`ped_release`,
-  entries removed without despawn), pursuit state is reset and the 20 s cooldown starts. Stopping the war
-  releases truce police and reverts relations too; the next war starts clean.
+- **Truce end**: when no living truce police remain for 3 s continuously (hysteresis), the truce ends. Ambient
+  police that can be adopted are taken in as truce police on the same 1 Hz pass and keep the truce open; ambient
+  peds that `ped_adopt` refuses (another addon's ped, the player's group) or that do not fit the 48-ped world cap
+  do not block the end (ending frees no slot for them either). On end the normal relation matrix is restored,
+  holdout flags are cleared and living fighters are put back on their faction sides, any surviving adopted truce
+  police are released (`ped_release`, entries removed without despawn), pursuit state is reset and the 20 s
+  cooldown starts. Stopping the war releases truce police and reverts relations too; the next war starts clean.
 - **Limitations**: ambient law peds adopted by another addon or in the player's group cannot be adopted and are
-  skipped; only peds inside the zone radius are seen (a zone larger than the scan's 64-handle window only sees
-  the nearest 64); the 48-ped world cap is shared with the war's own fighters, so a nearly full cap leaves no
-  room for truce police; the truce does not stop the game's wanted system or scripted police, only the war's own
-  factions. Not verified in-game yet.
+  skipped; the scan sees only the nearest 128 peds of any kind around the player inside the zone radius, so in a
+  very dense crowd some police can be beyond the cut for a pass; law peds riding in vehicles are ignored until
+  they are on foot; the 48-ped world cap is shared with the war's own fighters, so a nearly full cap leaves no
+  room for truce police (the truce then ends); the truce does not stop the game's wanted system or scripted
+  police, only the war's own factions. Not verified in-game yet.
 
 ## World-ped cap
 

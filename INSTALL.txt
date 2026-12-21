@@ -1,5 +1,5 @@
-PED WAR 0.5.5  -  install guide
-===============================
+PED WAR 0.5.6-dev  -  install guide
+===================================
 
 Ped War is a free addon for Kerosene. It stages a faction war around the
 player: small gangs (or gangs vs police), vehicle, boat, parachute and plane
@@ -33,6 +33,10 @@ the World API requirement stub row and the addon stays inert.
 
 WHICH ZIP
 ---------
+
+The zip names below are from the last release (0.5.5). The 0.5.6-dev version this
+guide is shipped with is a development build, not a release, and has no zip names
+of its own yet.
 
 PedWar-0.5.5.zip
     Just the addon. Pick this when Kerosene (with the World API) is already

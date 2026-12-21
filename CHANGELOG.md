@@ -13,19 +13,31 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
 
 - Police truce (**Factions > Police truce**, off by default; **Police needed** 2/4/6/8 ambient police, default 4;
   **Truce holdouts** 0/10/25/40 %, default 25 %; all snapshotted at war start) for gang-vs-gang wars. With enough
-  living ambient law peds inside the zone (category LAW or COP group, not war-owned), the war adopts them with
-  `ped_adopt` as truce police on the police side (`kPoliceFaction`, never despawned, released with `ped_release`
-  on death, truce end, war stop and shutdown), rolls each gang's fighters against the holdout share into
-  per-gang holdout sides (`pedwar_holdout_0..3`, four extra sides, ten owned in total), and applies a truce
-  relation matrix in both directions: gang mains are NEUTRAL to each other, holdouts keep fighting other gangs'
-  holdouts, everyone fights the police. New spawns, recruits and vehicle/air/transport crews roll holdouts during
-  the truce; every `ped_set_side` site goes through one holdout-aware side helper. Targeting, retargeting, squad
-  and individual pursuit, stalemate pushes and crew orders use a holdout-aware enemy test, holdout groups get
-  their own pursuit state, and pursuit state resets at truce start and end. The truce ends after 3 s with no
-  living truce police and no ambient police, then cools down for 20 s; normal relations return and living
+  living ambient law peds on foot inside the zone (category LAW or COP group, not war-owned, not in a vehicle),
+  the war adopts them with `ped_adopt` as truce police on the police side (`kPoliceFaction`, never despawned,
+  released with `ped_release` on death, truce end, war stop and shutdown; escalation upgrades skip them), and
+  starts only when at least **Police needed** were actually adopted. It rolls each gang's fighters against the
+  holdout share into per-gang holdout sides (`pedwar_holdout_0..3`, four extra sides created lazily, ten owned in
+  total; base sides are never created twice), and applies a truce relation matrix in both directions: gang mains
+  are NEUTRAL to each other, holdouts keep fighting other gangs' holdouts, everyone fights the police. New spawns,
+  recruits and vehicle/air/transport crews roll holdouts during the truce; every `ped_set_side` site goes through
+  one holdout-aware side helper. Targeting, retargeting, squad and individual pursuit, stalemate pushes and crew
+  orders use a holdout-aware enemy test, holdout groups get their own pursuit state, pursuit cooldown memos and
+  stall episodes are keyed by source and target group, and pursuit state resets at truce start and end. The truce
+  ends after 3 s with no living truce police (adoptable ambient police become truce police and hold it open;
+  refused or cap-blocked ambient peds do not), then cools down for 20 s; normal relations return and living
   fighters go back to their faction sides. Telemetry adds `truce A police P holdouts H`; the war-end summary adds
   `police truce: starts S, active T s, truce police killed K, released R`; war-start log adds
   `police truce on (need K, holdouts H%)` or `police truce off`. Version is `0.5.6-dev` (not a release).
+
+### Fixed
+
+- Police truce review fixes: a crew that converts after a truce ended no longer inherits a stale holdout flag
+  (conversion checks the live truce and truce end/stop clear the per-seat rolls); escalation upgrades no longer
+  re-arm truce police; anti-air gunners that turn holdout lose their crew slot immediately at truce start; the
+  truce scan reads the nearest 128 peds (was 64) and skips law peds in vehicles; the end hysteresis counts only
+  living truce police, so unadoptable or cap-blocked ambient peds cannot hold the truce open; each repetitive
+  truce warning has its own 10 s rate limit.
 
 ### Changed
 
