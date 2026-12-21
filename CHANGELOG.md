@@ -36,8 +36,12 @@ unavailable, and on stock Kerosene 0.14.2-alpha it shows only the World API requ
   handle, never a vehicle handle.
 - Telemetry: the 5 s line adds `backup A wanted W cops C busters B`; the war-end summary adds `wanted backup:
   starts S, active T s, cops adopted A, killed K, released R, buster orders N` when the war started with it armed.
-  Rate-limited `backup: ...` warnings reset each war. Existing World API only; header and VENDORED unchanged;
-  static validation only (not verified in-game).
+  Telemetry: the 5 s
+  line adds `backup A wanted W cops C busters B`; the war-end summary adds `wanted backup: starts S, active T s,
+  cops adopted A, killed K, released R, buster orders N` when the war started with it armed. Busters that died or
+  vanished before the arm job ran are skipped without a weapon give. Rate-limited `backup: ...` warnings and the
+  `backup: orders ...` line reset each war. Existing World API only; header and VENDORED unchanged; static
+  validation only (not verified in-game).
 
 ## [Unreleased] - 0.5.7-dev
 

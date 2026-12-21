@@ -445,17 +445,23 @@ double g_backupAdoptWarnAt = -1e9, g_backupCapWarnAt = -1e9, g_backupReleaseWarn
 double g_backupArmWarnAt = -1e9;
 struct BusterArmCtx {
     unsigned epoch = 0;
+    unsigned long jobId = 0;
     std::vector<KeroHandle> peds;
 };
 struct BusterArmResult {
     unsigned epoch = 0;
+    unsigned long jobId = 0;
     int armed = 0;
     int fallback = 0;
+    int dead = 0;  // skipped: ped gone or dead at arm time (no weapon give attempted)
 };
 std::vector<KeroHandle> g_busterArmQueued;  // UI fiber only
 std::vector<BusterArmResult> g_busterArmResults;
 std::mutex g_busterArmMutex;
-std::atomic<bool> g_busterArmBusy{false};
+bool g_busterArmBusy = false;        // one arm job in flight (UI fiber unless noted)
+unsigned long g_busterArmJobId = 0;  // 0.5.8 review M2: only the CURRENT job clears busy
+unsigned long g_busterArmJobSeq = 0; // UI fiber only: ever-increasing job id source
+double g_backupOrderLogAt = -1e9;    // rate limit for the `backup: orders ...` line
 void releaseRecruit(Fighter& f, const char* why, bool died = false);
 void releaseAllRecruits(const char* why);
 void releaseRecruitsBeyond(float factor);
@@ -6278,6 +6284,11 @@ void startWar() {
         g_busterArmResults.clear();
     }
     g_busterArmQueued.clear();
+    // 0.5.8 review M2: a buster job from an earlier war may still be running; its result is dropped because its
+    // job id no longer matches (or the results list is empty), so the flag starts clean for this war.
+    g_busterArmBusy = false;
+    g_busterArmJobId = 0;
+    g_backupOrderLogAt = -1e9;
     clearAaRoles();
     g_aaTimer = 0.0;
     g_aaDowned = 0;
@@ -6948,8 +6959,9 @@ void pushFaction(int faction) {
         }
         std::vector<size_t> members;
         for (size_t i = 0; i < g_fighters.size(); ++i)
+            // 0.5.8 review L2: wanted cops follow the player's chase; the stalemate push never moves them.
             if (g_fighters[i].faction == faction && g_fighters[i].holdout == holdout && g_fighters[i].alive &&
-                !g_fighters[i].despawned)
+                !g_fighters[i].despawned && !g_fighters[i].wantedCop)
                 members.push_back(i);
         for (size_t k = 0; k < members.size(); k += 2) {
             Fighter& f = g_fighters[members[k]];
@@ -7955,6 +7967,9 @@ int releaseAllWantedCops(const char* why, bool erase) {
 bool rollingBusterFor(int faction) {
     if (!g_warWantedBackup || g_warBustersPct <= 0) return false;
     if (!isGangFaction(faction) || faction < 0 || faction >= kMaxFactions) return false;
+    // 0.5.8 review L4: only partner-faction gang fighters roll as busters (Watching: every gang; Join faction A:
+    // faction A only; Target: none) - matches the README wording.
+    if (!wantedAssistFaction(faction)) return false;
     ++g_backupBusterCounter[faction];
     const int every = g_warBustersPct >= 50 ? 2 : 4;
     return (g_backupBusterCounter[faction] % every) == 0;
@@ -8055,6 +8070,7 @@ int adoptWantedPolice(const KeroVec3& at, int want) {
         configureFighter(f);
         g_fighters.push_back(f);
         ++adopted;
+        ++g_backupCopsAdopted;  // 0.5.8 review M1: per-cop counter for the war summary
         if (info.in_vehicle) ++inCars;
     }
     if (adopted > 0)
@@ -8120,8 +8136,19 @@ void busterArmJob(void* user) {
     if (!ctx) return;
     BusterArmResult res;
     res.epoch = ctx->epoch;
+    res.jobId = ctx->jobId;
     for (const KeroHandle& h : ctx->peds) {
         if (!g_live || !g_api || !handleValid(h)) continue;
+        // 0.5.8 review L1: never give weapons to - and never let the give attempts count toward the shared hash
+        // blacklist for - a buster that died or vanished while the job was queued. ped_info is a read-only call
+        // that is allowed on a worker fiber; a gone or dead ped is skipped before any weaponGiveAttempt.
+        KeroPedInfoV1 info{};
+        info.size = sizeof info;
+        const int32_t prc = g_api->ped_info(g_api->context, h, &info);
+        if (prc != KEROSENE_OK || info.alive != 1) {
+            ++res.dead;
+            continue;
+        }
         bool got = false;
         const bool finite = warAmmoOn();
         const int launcherAmmo = finite ? std::max(3, ammoBudget() / 12) : 20;
@@ -8157,7 +8184,11 @@ void backupOrderPass() {
             results.swap(g_busterArmResults);
         }
         for (const BusterArmResult& r : results) {
+            // 0.5.8 review M2: only the job currently marked in flight may clear the busy flag; a late result from
+            // a previous job (old war or old job id) cannot unlock a newer job that is still running.
+            if (!g_busterArmBusy || r.jobId == 0 || r.jobId != g_busterArmJobId) continue;
             g_busterArmBusy = false;
+            g_busterArmJobId = 0;
             if (!g_live || r.epoch != g_warEpoch.load()) continue;  // stale job from an earlier war/episode
             g_backupBustersArmed += r.armed;
             g_backupBustersFallback += r.fallback;
@@ -8182,10 +8213,12 @@ void backupOrderPass() {
         const size_t n = std::min(g_busterArmQueued.size(), size_t(kBusterBatch));
         BusterArmCtx* ctx = new BusterArmCtx;
         ctx->epoch = g_warEpoch.load();
+        ctx->jobId = ++g_busterArmJobSeq;
         ctx->peds.assign(g_busterArmQueued.begin(), g_busterArmQueued.begin() + std::ptrdiff_t(n));
         if (g_api->post_job(g_api->context, "Ped War: arm busters", busterArmJob, ctx) == KEROSENE_OK) {
             g_busterArmQueued.erase(g_busterArmQueued.begin(), g_busterArmQueued.begin() + std::ptrdiff_t(n));
             g_busterArmBusy = true;
+            g_busterArmJobId = ctx->jobId;
         } else {
             for (Fighter& f : g_fighters) {
                 for (const KeroHandle& h : ctx->peds)
@@ -8226,6 +8259,10 @@ void backupOrderPass() {
         }
     }
     if (orders > 0) g_backupOrderCursor = (lastIdx + 1) % total;
+    // 0.5.8 review L4: rate-limited order log (10 s) so the documented `backup: orders ...` line exists.
+    if (orders > 0 && truceWarnDue(g_backupOrderLogAt))
+        logf(KEROSENE_LOG_INFO, "backup: orders %d this pass (%d total, %d onto cops in vehicles)", orders,
+             g_backupOrders, g_backupBusterOrders);
 }
 
 void recruitPass() {
@@ -9174,7 +9211,9 @@ int32_t addonInit(const KeroseneApiV1* api) {
         g_busterArmResults.clear();
     }
     g_busterArmQueued.clear();
-    g_busterArmBusy = false;  // a result still in flight from before is dropped by its epoch stamp
+    g_busterArmBusy = false;  // a result still in flight from before is dropped by its stale job id / epoch
+    g_busterArmJobId = 0;
+    g_backupOrderLogAt = -1e9;
     // 0.5.7 moving war runtime state starts clean; the saved settings are clamped below.
     for (MovingSkirmish& s : g_moving) s = MovingSkirmish{};
     {

@@ -760,6 +760,9 @@ untouched). Partner-faction fighters prefer live wanted cops when they choose a 
 included) and get direct `ped_fight` orders while the backup is active, ignoring Pursue enemies and Engage range;
 the backup radius around the player is the only range gate. Orders are issued in passes every 2 s with a budget of
 14 orders, rotated so no fighter starves. Non-partner gangs keep the normal relation matrix and get no orders.
+Wanted cops keep their normal relation to the player: under **Watching** they respect you, while under **Join
+faction A** or **Target** the police still treat you as a target and may attack you (partner assist is faction A
+only for Join A and none for Target).
 
 **Vehicle busters.** At creation, each partner-faction fighter is rolled as a buster with the chosen share
 (deterministic per faction: 25 % is every 4th fighter, 50 % every 2nd). A worker job gives busters the Hauners H-AT
@@ -775,15 +778,18 @@ the truce ends.
 
 Logs: `backup: adopted N law peds as wanted cops (...)`, `backup: wanted level L: partner fighters (...) engage
 wanted cops (...)`, `backup: wanted cop died|released (reason)`, `backup: over after T s: ...`, `backup: armed N
-busters (...)`, rate-limited `backup: ...` warnings and `backup: orders ...`; the 5 s telemetry line adds
+busters (...)`, rate-limited `backup: ...` warnings (including the `backup: orders N this pass ...` line, at most
+every 10 s); the 5 s telemetry line adds
 `backup A wanted W cops C busters B` and the war-end summary adds `wanted backup: starts S, active T s, cops adopted
 A, killed K, released R, buster orders N` when the war started with it armed.
 
 Limitations: the launcher and frag hashes are whatever Kerosene accepts - a rejected hash is blacklisted and the
 buster falls back to the Heavy loadout; "in a vehicle" comes from `ped_info().in_vehicle`, so a cop who is still
 targeted while climbing out or getting in can be shot at on foot; busters and orders only act on peds the mod
-already tracks (cops adopted before the backup ends); the backup is not verified in-game yet - 0.5.8-dev is
-build-validated only.
+already tracks (cops adopted before the backup ends); a buster that died or vanished before its arm job ran is
+skipped, and the escalation re-arm can replace a buster's launcher with the tier loadout later in the war;
+eligibility only checks `ped_adopt`/`ped_release` and `wanted_get` (not the other world ped calls); the backup is
+not verified in-game yet - 0.5.8-dev is build-validated only.
 
 ## World-ped cap
 
