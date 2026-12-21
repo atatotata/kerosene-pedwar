@@ -1,10 +1,40 @@
-# Ped War
+# Ped War — GTA VI NPC faction war addon for Kerosene (LarpCity / LCP)
 
-A Kerosene addon (.asi) for the LarpCity GTA VI emulator that stages a faction war around the player.
+[![CI](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/atatotata/kerosene-pedwar)](https://github.com/atatotata/kerosene-pedwar/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**Ped War** is a free, open-source **GTA VI** mod for the **Kerosene** trainer: an NPC faction war (gang war) addon
+for single-player story mode on the **LarpCity** GTA VI emulator (LCP). It spawns gangs, police, locals or animals as
+rival factions around the player and lets them fight it out, from small skirmishes to escalating wars with cars,
+aircraft and boats.
+
+**Contents**
+
+- [What is Ped War?](#what-is-ped-war)
+- [Features](#features)
+- [Requirements and compatibility](#requirements-and-compatibility)
+- [Install and quick start](#install-and-quick-start)
+- [Build from source](#build-from-source) and [Header vendoring](#header-vendoring)
+- [Menu](#menu)
+- [How it fights](#how-it-fights)
+- [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements)
+- [Escalation](#escalation), [Finite ammo](#finite-ammo) and [Police truce](#police-truce)
+- [World-ped cap](#world-ped-cap) and [Logging](#logging)
+- [Known limits / World API gaps](#known-limits--world-api-gaps)
+- [FAQ](#faq)
+- [Troubleshooting](#troubleshooting)
+- [Related projects](#related-projects)
+- [Credits and legal](#credits-and-legal) and [License](#license)
+
+## What is Ped War?
+
+Ped War is a Kerosene addon (`.asi`) for the LarpCity GTA VI emulator that stages a faction war around the player.
 It is built against a custom Kerosene **World API** fork rebased on upstream Kerosene **0.14.2-alpha**
 (fork addon ABI **1.6**, minor 6; all stock ABI 1.3 fields come first and the World API is appended after them)
 and lives under **Addons > Ped War**.
-Current version: **0.5.6-dev**.
+Current version: **0.5.6-dev** (a development build; tagged releases are on the
+[Releases](https://github.com/atatotata/kerosene-pedwar/releases) page).
 
 Ped War needs that custom fork's World API. On stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) it
 still loads — it declares addon ABI minor 1, never the header's 6 — but every World API field fails
@@ -16,16 +46,44 @@ Ped War spawns its own micro-factions in a ring around the player, gives each fa
 arms them, and re-tasks them against the nearest enemy. Counts, intensity, zone, reinforcements, player role
 and safety caps are all menu settings and are saved between sessions.
 
-[![CI](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml/badge.svg)](https://github.com/atatotata/kerosene-pedwar/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/atatotata/kerosene-pedwar)](https://github.com/atatotata/kerosene-pedwar/releases)
+## Features
 
-## Requirements
+- **Faction war around the player** - 2-4 micro-factions (gangs, Gangs vs Police, or Random) deploy as groups in
+  their own sectors of a 50-300 m war zone, get relationship sides and weapons, and fight until the timer runs out,
+  one side is left standing, or forever (Endless). Intensity presets: Skirmish 4 v 4, Brawl 8 v 8, Warzone 12 v 12.
+  Fixed zone or Follow player. Factions can use gang members, ambient local models, animals, or female-only /
+  male-only pools. See [How it fights](#how-it-fights) and the [Menu](#menu).
+- **Ambient recruits** - nearby gang and law peds inside the recruit radius are adopted into the war, armed if
+  unarmed, and released (never despawned) when the war ends or they leave the zone.
+- **Pursuit and stalemate push** - idle or out-of-range fighters chase the enemy in Squad or Individual mode with an
+  engage range and cooldowns; when a fight stalls, each side pushes half its fighters toward the enemy.
+- **Reinforcements by land, air and sea** - foot waves and crewed car waves (optionally police cars), plus boats,
+  parachute drops and plane landings. Trains are disabled since 0.5.4 because the game build faults on the train
+  native. See [Vehicle waves](#vehicle-waves) and [Transport reinforcements](#transport-reinforcements).
+- **Escalation and aircraft** - optional tiers T0-T4 raise weapons and vehicles over time, and helicopter waves
+  (Circle & shoot or Land & rappel) can be sent on their own timer. See [Escalation](#escalation).
+- **Anti-air (gangs)** - when an enemy aircraft comes within range, the nearest gang fighters pick up launchers and
+  engage it (an Escalation toggle, on by default).
+- **Finite ammo (0.5.5)** - every armed fighter can be given a limited ammo budget (60, 120, 240 or 480 rounds) and
+  switches to melee, retreat or resupply at the anchor when empty. See [Finite ammo](#finite-ammo).
+- **Female-only and male-only factions (0.5.5)** - each faction slot can be restricted to female or male models.
+- **Police truce (0.5.6-dev, off by default)** - in gang-vs-gang wars, enough ambient police in the zone can make the
+  gangs hold fire while a share of each gang keeps fighting. See [Police truce](#police-truce).
+- **Player roles** - Watching, Join faction A or Target, optional faction blips and Keep wanted down.
+- **Safety caps and clean-up** - Max total peds (World API cap 48), max cars alive, Clean up now, and every stop path
+  despawns or releases the peds, cars, aircraft and blips Ped War owns.
+
+## Requirements and compatibility
 
 - The **LarpCity GTA VI emulator** (or a compatible build) with **ViceHook**
   installed. Kerosene runs on ViceHook.
 - **Kerosene with the World API**: the custom World API fork (fork addon ABI 1.6, built on upstream Kerosene
   **0.14.2-alpha**). Stock Kerosene 0.14.2-alpha has no World API fields. The `-with-Kerosene-WorldAPI`
   release zip bundles a Kerosene build from the pinned fork commit.
+- **Game build 1.0.2.1** (GTA VI Xbox Series), the build Kerosene targets, on Windows PC. Faction model names and
+  weapon hashes are embedded in the addon for this build.
+- **Single-player only, offline.** Ped War is not for GTA Online, GTA VI Online or any multiplayer service, and it is
+  not affiliated with Rockstar Games or Take-Two Interactive.
 - Ped War itself needs no ViceHook SDK, import library or extra DLLs: it talks
   only to Kerosene's addon API table.
 
@@ -36,7 +94,17 @@ The addon declares addon ABI **1.1** (`abi_minor = 1`) so release Kerosene 0.10.
 higher minor; it never reports the header's minor 6. The Kerosene loader only rejects a major mismatch, and the
 World API fields are detected with `KEROSENE_API_HAS`.
 
-## Install
+| Kerosene host | What Ped War does |
+| --- | --- |
+| World API fork (fork addon ABI 1.6, on upstream 0.14.2-alpha) | Full feature set |
+| Older World API builds without `ped_ammo_set` | War runs; Finite Ammo rows show `Needs Kerosene with ped_ammo_set (ABI 1.3)` and ammo stays infinite |
+| Stock Kerosene 0.14.2-alpha (ABI 1.3, no World API fields) | Loads, shows only the World API requirement stub row, stays inert |
+
+## Install and quick start
+
+**Quick start:** download `PedWar-<version>-with-Kerosene-WorldAPI.zip` from
+[Releases](https://github.com/atatotata/kerosene-pedwar/releases), copy its contents into your emulator's `mods\`
+folder (the one with `ViceHook.dll`), start the game and open **Addons > Ped War**, then press **Start War**.
 
 ### Download
 
@@ -134,7 +202,6 @@ writes `dist\PedWar-<version>.zip` with `PedWar.asi`, `README.md`, `INSTALL.txt`
 and `LICENSE`. Pass `-KeroseneDir <built Kerosene checkout>` to also write
 `dist\PedWar-<version>-with-Kerosene-WorldAPI.zip` with `Kerosene.asi`, its
 `Kerosene\` data folder and `LICENSE-Kerosene`.
-
 
 ## Menu
 
@@ -683,6 +750,100 @@ Every line is written through `api->log` with the `pedwar:` prefix, so `ViceHook
   handle, so whether a spawned ped is targeting the player cannot be read; the addon logs that limitation once
   per war instead of guessing.
 - Animal flee (`TASK_FLEE_PED`) is deliberately never used: it crashes this game build.
+
+## FAQ
+
+### Is Ped War for GTA Online or GTA VI Online?
+
+No. Ped War is a single-player, offline addon for the LarpCity GTA VI emulator, loaded through the Kerosene trainer.
+It has no online or multiplayer features, makes no network connections, and is not affiliated with, endorsed by or
+sponsored by Rockstar Games or Take-Two Interactive.
+
+### Do I need Kerosene with the World API fork?
+
+Yes, for full function. Ped War is built against the custom Kerosene World API fork (fork addon ABI 1.6, rebased on
+upstream Kerosene 0.14.2-alpha). Stock Kerosene 0.14.2-alpha still accepts the addon, but its page then shows only
+the World API requirement stub row and the addon stays inert. The easiest route is the
+`PedWar-<version>-with-Kerosene-WorldAPI.zip` release zip, which bundles a Kerosene build from the pinned fork
+commit.
+
+### Which game build and emulator does Ped War target?
+
+GTA VI Xbox Series build **1.0.2.1** on the **LarpCity** GTA VI emulator (LCP) with ViceHook, on Windows PC. Faction
+model names and weapon hashes are embedded for that build; a different game build is not supported.
+
+### How is Ped War different from Bodyguards+?
+
+[Bodyguards+](https://github.com/atatotata/kerosene-bodyguards-plus) is a separate Kerosene addon that hires a
+bodyguard squad which follows and fights for the player; it runs on stock Kerosene (addon ABI 1.2, no World API).
+Ped War goes the other way: it gives you no guards, it spawns NPC factions that fight each other around you. The two
+are separate `.asi` files and can be installed side by side; Ped War's ambient recruit and police-truce scans skip
+the player's bodyguards and peds owned by other addons.
+
+### Can I use Ped War with other Kerosene addons and mods?
+
+Generally yes. Addons are separate `.asi` files, and Ped War puts fighters only on relationship sides it created
+itself: game-owned groups are never touched, adopted peds are released with `ped_release` instead of despawned, and
+other addons' peds are left alone. Keep in mind that Ped War budgets its own fighters, crews and cars against
+Kerosene's limits (48 owned world peds and 12 vehicles at once), and that the more peds and vehicles are active at
+once, the more work the game build has to do.
+
+### Will Ped War cause lag or crashes?
+
+Ped War can field up to 40 peds (the World API cap is 48) and up to 12 vehicles at once, so busy settings are heavy
+for the game build. Spawning runs as small batches on Kerosene's worker fiber (at most 3 fighters per job), as do
+arming and clean-up jobs, so the frame tick never waits on them; dead fighters are despawned after 8 s to free
+world-ped slots. If
+the game feels slow, lower **Intensity**, **Max total peds**, **Max cars alive** or turn off waves and aircraft. Save
+your game first: trains are disabled since 0.5.4 because the train native faults in this build, and the police truce
+(0.5.6-dev) has not been verified in-game yet.
+
+### Where can I see what Ped War is doing?
+
+Filter `ViceHook.log` for the `pedwar:` prefix. Every war logs its settings at start, periodic alive/dead telemetry
+every 5 s, spawn, car, air and transport events, and a war-end summary. See [Logging](#logging).
+
+## Troubleshooting
+
+- **No Ped War page in the menu** - check that `Kerosene.asi` and `PedWar.asi` sit in the emulator's `mods\` folder
+  next to `ViceHook.dll`, and that ViceHook is loading Kerosene (`ViceHook.log` should mention Kerosene). Addons
+  show up under **Addons** in Kerosene's main menu.
+- **The page says "Needs Kerosene with World API" or shows only a stub row** - you are running stock Kerosene
+  0.14.2-alpha or another build without the World API fields. Use the `-with-Kerosene-WorldAPI` zip or update
+  Kerosene to the World API fork. Do not run Kerosene's `update.bat` or installer while you use the bundled build:
+  they replace `Kerosene.asi` with a stock release that has no World API and Ped War then shows the stub row again;
+  the updater keeps a copy of the replaced file under `Kerosene-backup\`.
+- **Rows that read `Needs newer Kerosene` or `Needs Kerosene with ped_ammo_set (ABI 1.3)`** - the Kerosene you run
+  lacks that World API call. Only that feature is unavailable (the row is replaced by an info row); the rest of the
+  war still runs. Trains read "Trains (disabled: unsafe)" since 0.5.4 and never run.
+- **A wave is skipped or the log says `capped by Kerosene limit 48` / `KEROSENE_LIMIT`** - the world-ped or vehicle
+  cap was reached, usually with dead fighters still awaiting their 8 s corpse clean-up or with another addon holding
+  slots. The next wave retries; lower **Max total peds** or **Max cars alive** if it keeps happening. **Safety >
+  Clean up now** despawns everything Ped War owns.
+- **Something goes wrong in game** - filter `ViceHook.log` for `pedwar:` and attach those lines to a bug report.
+
+## Related projects
+
+- [Kerosene World API fork (atatotata/Kerosene)](https://github.com/atatotata/Kerosene) - the host build Ped War is
+  compiled against (`feature/world-api-0.14.2`).
+- [Kerosene upstream (ACDevkit/Kerosene)](https://github.com/ACDevkit/Kerosene) - the free, open-source GTA VI
+  trainer this addon plugs into; official site [kerosene.gg](https://kerosene.gg).
+- [Bodyguards+](https://github.com/atatotata/kerosene-bodyguards-plus) - bodyguard squad addon for Kerosene.
+- [Map ESP](https://github.com/atatotata/kerosene-mapesp),
+  [Loot ESP](https://github.com/atatotata/kerosene-lootesp) and
+  [Map ESP Contributor](https://github.com/atatotata/kerosene-mapcontrib) - other Kerosene addons by the same author.
+- [ViceHook](https://github.com/0x000NULL/vicehook) - the script hook Kerosene and Ped War run on.
+- [Ped War releases](https://github.com/atatotata/kerosene-pedwar/releases) and [CHANGELOG.md](CHANGELOG.md).
+
+## Credits and legal
+
+- Kerosene is by ACDevkit and the Kerosene contributors; the addon API is by NaVAWU. Kerosene is MIT-licensed, and
+  the `-with-Kerosene-WorldAPI` zip bundles a build of the custom World API fork, not an official Kerosene release.
+- ViceHook is by 0x000NULL (MIT), the script hook Kerosene runs on.
+- Ped War is an unofficial, fan-made addon. It is not affiliated with, endorsed by or sponsored by Rockstar Games or
+  Take-Two Interactive; GTA, Grand Theft Auto and GTA VI are trademarks of their respective owners.
+- Ped War is for single-player story mode on the LarpCity GTA VI emulator only. It has no online or multiplayer
+  features and makes no network connections.
 
 ## License
 
